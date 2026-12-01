@@ -1,22 +1,25 @@
 # isolate
 
-Start any Windows program as a separate instance with its own AppData, cache and login — e.g. two Discord windows logged in to two different accounts.
+Windows launcher that starts any installed program normally, in its own profile (separate AppData, cache and login — e.g. two Discord or Claude windows with two accounts), and/or as administrator.
 
 ## Features
-- One folder per profile; each profile keeps its own settings, cache and login
-- Built-in shortcuts: `discord`, `discord-ptb`, `discord-canary`
-- Works with any `.exe` (Electron apps, browsers, most apps that store data in AppData)
-- No dependencies, single small binary
+- Launcher window with search, listing the same apps as the Start menu (shortcuts + Store apps like Claude), with icons
+- Profiles: each profile has its own AppData, cache and login; your Documents, Desktop, Downloads and other home folders stay fully accessible
+- Run as administrator (UAC prompt), also combined with a profile
+- Browse… or drag & drop any `.exe` / `.lnk` onto the window
+- Keyboard: type to search, ↑/↓ to select, Enter to launch, Esc to clear
+- Command line for scripts and desktop shortcuts
+- Liquid Glass look; respects Windows "Transparency effects" and "Animation effects" settings
 
 ## Voraussetzungen
 - Windows 10/11
-- Rust toolchain (`cargo`) to build
+- Rust 1.94+ (`cargo`) and Visual Studio Build Tools to build
 
 ## Installation
 ```powershell
 cargo build --release
 ```
-Binary: `target\release\isolate.exe` — copy it anywhere (e.g. into a folder on your `PATH`).
+Binary: `target\release\isolate.exe` — copy it anywhere and pin it to Start/taskbar.
 
 ## Konfiguration
 | Variable | Default | Meaning |
@@ -24,32 +27,40 @@ Binary: `target\release\isolate.exe` — copy it anywhere (e.g. into a folder on
 | `ISOLATE_HOME` | `%USERPROFILE%\.isolate\profiles` | where profiles are stored |
 
 ## Verwendung
-```powershell
-isolate run work discord          # second Discord, log in with account 2
-isolate run gaming discord        # third Discord, account 3
-isolate run alt "C:\Path\App.exe" --some-flag
-isolate run --home alt "C:\Path\App.exe"   # also redirect USERPROFILE
-isolate run --wait test cmd       # wait and return the exit code
-isolate list
-isolate path work                 # show the profile folder
-isolate remove work               # delete the profile (logs that instance out)
-```
-Your normal Discord keeps running as usual; each profile is an extra, independent instance. First start of a profile shows the login screen.
+**Window:** start `isolate.exe`, search the app, choose a profile (or create one, e.g. `work`), optionally tick *Run as administrator*, press **Launch**. The first start in a new profile shows the app's login screen — log in with the other account there.
 
-Desktop shortcut: target `C:\path\isolate.exe run work discord`.
+**Command line:**
+```powershell
+isolate run work discord                       # second Discord in profile "work"
+isolate run --admin none "C:\Path\App.exe"     # normal start, as administrator
+isolate run --admin alt "C:\Path\App.exe" -x   # profile "alt" + administrator
+isolate list | isolate path work | isolate remove work
+```
+Desktop shortcut for a fixed setup: target `C:\path\isolate.exe run work discord`.
 
 ## How it works
-The program is started with `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` (optionally `USERPROFILE`) pointing into the profile folder. Apps that store data there (Discord and other Electron apps, most others) get a fresh, separate data folder, and Electron's single-instance lock is per data folder, so a second instance can start.
+Windows apps (incl. Electron/Chromium apps like Discord and Claude) find AppData through `%USERPROFILE%`. A profile sets `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` to its own folder and adds directory junctions there to your real home folders (everything except `AppData`), so only settings, cache and logins are separate. Electron's single-instance lock is per data folder, so a second instance can start.
+
+- **Store apps** (e.g. Claude) can't be started directly from `WindowsApps`; the launcher uses the app's execution alias (e.g. `claude-desktop.exe`). Store apps without an alias start the normal Windows way only (no profiles/admin).
+- **Admin:** the launcher restarts itself elevated, which then sets up the profile and starts the app, so the app gets both admin rights and the profile.
+- **Delete profile** removes the junctions as links first; your real folders are never touched (covered by a test).
 
 ## Projektstruktur
-- `src/main.rs` — CLI, profile handling, launcher, tests
-- `Cargo.toml` — package manifest
+- `src/main.rs` — entry: window without arguments, command line with arguments
+- `src/gui.rs` — launcher window (egui/eframe)
+- `src/apps.rs` — finds installed apps (Start-menu shortcuts + `shell:AppsFolder`)
+- `src/launch.rs` — starting programs, admin relaunch, argument quoting
+- `src/profile.rs` — profile folders, environment, junctions, delete
+- `src/win.rs` — Windows API: elevation, icons, file dialog, shortcuts, settings
+- `src/cli.rs` — command line
 
 ## Troubleshooting
-- **Second window doesn't open / focuses the first one:** the app uses a global lock (not AppData-based). Not fixable by env redirection.
-- **App ignores the profile:** it stores data in the registry or an absolute path. Try `--home`.
-- **`remove` fails:** close the program running in that profile first.
-- **`discord not found`:** Discord isn't installed in `%LOCALAPPDATA%\Discord`; pass the full path to `Discord.exe` instead.
+- **Second window doesn't open / focuses the first one:** the app uses a lock that isn't tied to its data folder; not fixable this way.
+- **App ignores the profile:** it stores its login in the registry or the Windows Credential Manager (shared by all profiles).
+- **"no profiles" next to an app:** Windows starts it itself (Store app without alias, system app); it only starts normally.
+- **Delete fails:** close the app running in that profile first.
+- **Build error "file used by another process":** antivirus scanning `target\`; set `CARGO_TARGET_DIR` to a short path, e.g. `%TEMP%\isolate-target`.
+- **`.gitconfig` and other files directly in your home folder** are not linked into profiles (only folders are).
 
 ## Version
-0.1.0
+0.2.0

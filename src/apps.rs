@@ -1,0 +1,231 @@
+//! Finds the installed programs, like the Windows Start menu does:
+//! Start-menu shortcuts (.lnk) plus everything in `shell:AppsFolder`
+//! (Store/MSIX apps such as Claude, system apps).
+
+use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::launch::Target;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Debug)]
+pub struct App {
+    pub name: String,
+    /// Small grey text under the name (path or "Store app").
+    pub detail: String,
+    /// Program that can be started directly (needed for profiles and admin).
+    pub target: Option<Target>,
+    /// Windows AppID, used to start Store/system apps the normal way.
+    pub app_id: Option<String>,
+    /// What to ask Windows for the icon (file path or `shell:AppsFolder\…`).
+    pub icon_source: String,
+}
+
+impl App {
+    pub fn can_isolate(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// What to start: the direct program when isolating or elevating,
+    /// otherwise the Windows way (via the AppID) if there is one.
+    pub fn launch_target(&self, isolate_or_admin: bool) -> Option<Target> {
+        match (&self.app_id, isolate_or_admin) {
+            (Some(id), false) => Some(Target {
+                exe: PathBuf::from("explorer.exe"),
+                args: format!("shell:AppsFolder\\{id}"),
+                cwd: None,
+            }),
+            _ => self.target.clone(),
+        }
+    }
+
+    /// A program the user picked or dropped (.exe, .lnk, .bat, …).
+    pub fn from_path(path: &Path) -> Result<App, String> {
+        let is_lnk = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        let target = if is_lnk {
+            let s = crate::win::read_shortcut(path)?;
+            Target { exe: s.target, args: s.args, cwd: s.cwd }
+        } else {
+            if !path.is_file() {
+                return Err(format!("{} is not a file", path.display()));
+            }
+            Target { exe: path.to_path_buf(), args: String::new(), cwd: None }
+        };
+        Ok(App {
+            name: path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            detail: target.exe.display().to_string(),
+            target: Some(target),
+            app_id: None,
+            icon_source: path.display().to_string(),
+        })
+    }
+}
+
+/// Lists installed programs. Takes about a second (runs PowerShell once).
+pub fn discover() -> Result<Vec<App>, String> {
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+        .arg(encode_command(DISCOVER_SCRIPT))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("cannot run PowerShell: {e}"))?;
+    let apps = parse(&String::from_utf8_lossy(&output.stdout));
+    if apps.is_empty() {
+        return Err(format!(
+            "no programs found: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(apps)
+}
+
+/// Rows: kind, name, exe, args, cwd, app_id, icon_source (tab-separated).
+fn parse(text: &str) -> Vec<App> {
+    let mut seen_names = HashSet::new();
+    let mut apps = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [kind, name, exe, args, cwd, app_id, icon] = f[..] else { continue };
+        let name = name.trim();
+        if name.is_empty() || !seen_names.insert(name.to_lowercase()) {
+            continue; // same entry from both Start-menu folders, or already listed
+        }
+        let target = (!exe.is_empty()).then(|| Target {
+            exe: PathBuf::from(exe),
+            args: args.to_string(),
+            cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
+        });
+        let detail = match (kind, &target) {
+            ("store", Some(_)) => "Store app".to_string(),
+            ("store", None) => "Store app · no profiles".to_string(),
+            ("shell", _) => "Windows app · no profiles".to_string(),
+            (_, Some(t)) => t.exe.display().to_string(),
+            (_, None) => "shortcut · no profiles".to_string(),
+        };
+        apps.push(App {
+            name: name.to_string(),
+            detail,
+            target,
+            app_id: (!app_id.is_empty()).then(|| app_id.to_string()),
+            icon_source: icon.to_string(),
+        });
+    }
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
+}
+
+/// PowerShell -EncodedCommand wants base64 of UTF-16LE.
+fn encode_command(script: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+const DISCOVER_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+function Row { ($args | ForEach-Object { "$_" -replace "[`t`r`n]", ' ' }) -join "`t" }
+
+# 1. Start-menu shortcuts (all users + current user)
+$sh = New-Object -ComObject WScript.Shell
+$dirs = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+Get-ChildItem $dirs -Recurse -Filter *.lnk | ForEach-Object {
+  if ($_.BaseName -match 'uninstall|deinstall') { return }
+  $s = $sh.CreateShortcut($_.FullName)
+  $t = $s.TargetPath
+  if ($t -like '*.exe' -and $t -notlike '*\Windows\Installer\*') {
+    Row 'lnk' $_.BaseName $t $s.Arguments $s.WorkingDirectory '' $_.FullName
+  }
+}
+
+# 2. Everything else in the Start menu (Store apps, system apps)
+$pk = @{}; Get-AppxPackage | ForEach-Object { $pk[$_.PackageFamilyName] = $_ }
+Get-StartApps | ForEach-Object {
+  $id = $_.AppID; $exe = ''; $kind = 'shell'
+  if ($id -like '*!*') {
+    $kind = 'store'
+    $pfn, $appId = $id.Split('!', 2)
+    $p = $pk[$pfn]
+    if ($p) {
+      $m = [xml](Get-Content -LiteralPath (Join-Path $p.InstallLocation 'AppxManifest.xml') -Raw)
+      $app = $m.Package.Applications.Application | Where-Object { $_.Id -eq $appId } | Select-Object -First 1
+      $alias = if ($app) { $app.SelectSingleNode(".//*[local-name()='ExecutionAlias']") }
+      if ($alias) {
+        $path = Join-Path "$env:LOCALAPPDATA\Microsoft\WindowsApps" $alias.Alias
+        if (Test-Path -LiteralPath $path) { $exe = $path }
+      }
+    }
+  }
+  Row $kind $_.Name $exe '' '' $id "shell:AppsFolder\$id"
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rows_and_dedupes_by_name() {
+        let text = "lnk\tDiscord\tC:\\D\\Discord.exe\t--processStart Discord.exe\t\t\tC:\\s\\Discord.lnk\n\
+                    lnk\tdiscord\tC:\\other.exe\t\t\t\tC:\\x.lnk\n\
+                    store\tClaude\tC:\\WA\\claude-desktop.exe\t\t\tClaude_x!Claude\tshell:AppsFolder\\Claude_x!Claude\n\
+                    shell\tCalculator\t\t\t\tMicrosoft.Calc!App\tshell:AppsFolder\\Microsoft.Calc!App\n\
+                    broken line\n";
+        let apps = parse(text);
+        let names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Calculator", "Claude", "Discord"]);
+
+        let discord = &apps[2];
+        assert_eq!(discord.target.as_ref().unwrap().args, "--processStart Discord.exe");
+        assert!(discord.can_isolate());
+
+        let calc = &apps[0];
+        assert!(!calc.can_isolate());
+        let t = calc.launch_target(false).unwrap();
+        assert_eq!(t.args, "shell:AppsFolder\\Microsoft.Calc!App");
+        assert!(calc.launch_target(true).is_none());
+
+        // Claude: normal start via AppID, isolated start via its alias.
+        let claude = &apps[1];
+        assert_eq!(claude.launch_target(false).unwrap().exe, PathBuf::from("explorer.exe"));
+        assert!(claude.launch_target(true).unwrap().exe.ends_with("claude-desktop.exe"));
+    }
+
+    #[test]
+    fn base64_matches_reference() {
+        // "hi" as UTF-16LE = 68 00 69 00 -> "aABpAA=="
+        assert_eq!(encode_command("hi"), "aABpAA==");
+        assert_eq!(encode_command("abc"), "YQBiAGMA");
+    }
+
+    #[test]
+    #[ignore] // needs a real Windows desktop; run with `cargo test -- --ignored`
+    fn discovers_real_programs() {
+        let apps = discover().unwrap();
+        assert!(apps.len() > 10, "only {} apps", apps.len());
+        for a in apps.iter().filter(|a| a.name.contains("Claude") || a.name.contains("Discord")) {
+            println!("{} | isolatable={} | {:?}", a.name, a.can_isolate(), a.target);
+        }
+    }
+}
