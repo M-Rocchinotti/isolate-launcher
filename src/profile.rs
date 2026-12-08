@@ -85,7 +85,30 @@ pub fn prepare(dir: &Path, real_home: &Path) -> Result<(), String> {
             create_junction(&link, &target)?;
         }
     }
-    Ok(())
+    link_store_aliases(dir, real_home)
+}
+
+/// Sub-path of a home folder where Windows keeps the Store apps' execution
+/// aliases (`claude-desktop.exe`, `claude-ssh-askpass.exe`, ...).
+const STORE_ALIASES: [&str; 4] = ["AppData", "Local", "Microsoft", "WindowsApps"];
+
+fn store_aliases(home: &Path) -> PathBuf {
+    STORE_ALIASES.iter().fold(home.to_path_buf(), |path, part| path.join(part))
+}
+
+/// Links the real Store-alias folder into the profile. Store apps look their
+/// own helper programs up there through `%LOCALAPPDATA%`; without the link
+/// they fall back to the package path, which other programs may not start
+/// (Claude: "this computer won't start Claude's SSH sign-in helper").
+fn link_store_aliases(dir: &Path, real_home: &Path) -> Result<(), String> {
+    let target = store_aliases(real_home);
+    let link = store_aliases(dir);
+    if !target.is_dir() || fs::symlink_metadata(&link).is_ok() {
+        return Ok(());
+    }
+    let parent = link.parent().unwrap_or(dir);
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    create_junction(&link, &target)
 }
 
 /// Real home sub-folders that get a link inside the profile: everything
@@ -134,15 +157,17 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
         return Err(format!("profile '{name}' does not exist"));
     }
     // Remove the links first, explicitly, so nothing can ever follow them.
+    let mut candidates = vec![store_aliases(&dir)];
     if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.filter_map(Result::ok) {
-            let is_link = fs::symlink_metadata(entry.path())
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            if is_link {
-                fs::remove_dir(entry.path())
-                    .map_err(|e| format!("cannot remove link {}: {e}", entry.path().display()))?;
-            }
+        candidates.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+    }
+    for path in candidates {
+        let is_link = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            fs::remove_dir(&path)
+                .map_err(|e| format!("cannot remove link {}: {e}", path.display()))?;
         }
     }
     fs::remove_dir_all(&dir).map_err(|e| {
@@ -204,6 +229,31 @@ mod tests {
         remove(&root, "p1").unwrap();
         assert!(!profile.exists());
         assert_eq!(fs::read(home.join("Documents").join("keep.txt")).unwrap(), b"precious");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn store_aliases_are_linked_and_remove_keeps_them() {
+        let base = temp("aliases");
+        let home = base.join("home");
+        let real_aliases = store_aliases(&home);
+        fs::create_dir_all(&real_aliases).unwrap();
+        fs::write(real_aliases.join("app-helper.exe"), b"alias").unwrap();
+        let root = base.join("profiles");
+        let profile = dir(&root, "p1").unwrap();
+
+        prepare(&profile, &home).unwrap();
+        prepare(&profile, &home).unwrap(); // second launch: link already exists
+        // The app finds its helper through the profile's LOCALAPPDATA ...
+        let local = env_vars(&profile).into_iter().find(|(k, _)| *k == "LOCALAPPDATA").unwrap().1;
+        let seen = local.join("Microsoft").join("WindowsApps").join("app-helper.exe");
+        assert_eq!(fs::read(seen).unwrap(), b"alias");
+        // ... while the rest of the profile's AppData stays its own.
+        assert!(!fs::symlink_metadata(local.join("Microsoft")).unwrap().file_type().is_symlink());
+
+        remove(&root, "p1").unwrap();
+        assert!(!profile.exists());
+        assert_eq!(fs::read(real_aliases.join("app-helper.exe")).unwrap(), b"alias");
         fs::remove_dir_all(&base).unwrap();
     }
 

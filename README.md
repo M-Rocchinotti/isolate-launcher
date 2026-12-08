@@ -42,6 +42,7 @@ Desktop shortcut for a fixed setup: target `C:\path\isolate.exe run work discord
 Windows apps (incl. Electron/Chromium apps like Discord and Claude) find AppData through `%USERPROFILE%`. A profile sets `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` to its own folder and adds directory junctions there to your real home folders (everything except `AppData`), so only settings, cache and logins are separate. Electron's single-instance lock is per data folder, so a second instance can start.
 
 - **Store apps** (e.g. Claude) can't be started directly from `WindowsApps`; the launcher uses the app's execution alias (e.g. `claude-desktop.exe`). Store apps without an alias start the normal Windows way only (no profiles/admin).
+- **Store app helpers:** the profile's `AppData\Local\Microsoft\WindowsApps` is a link to your real one, so Store apps still find their own helper programs (e.g. Claude's SSH sign-in helper `claude-ssh-askpass.exe`).
 - **Admin:** the launcher restarts itself elevated, which then sets up the profile and starts the app, so the app gets both admin rights and the profile.
 - **Delete profile** removes the junctions as links first; your real folders are never touched (covered by a test).
 
@@ -58,9 +59,10 @@ Windows apps (incl. Electron/Chromium apps like Discord and Claude) find AppData
 - **Second window doesn't open / focuses the first one:** the app uses a lock that isn't tied to its data folder; not fixable this way.
 - **App ignores the profile:** it stores its login in the registry or the Windows Credential Manager (shared by all profiles).
 - **"no profiles" next to an app:** Windows starts it itself (Store app without alias, system app); it only starts normally.
+- **Claude: "this computer won't start Claude's SSH sign-in helper":** fixed in 0.2.1; start Claude through isolate 0.2.1 or newer once, the missing link is added to existing profiles.
 - **Delete fails:** close the app running in that profile first.
 - **Build error "file used by another process":** antivirus scanning `target\`; set `CARGO_TARGET_DIR` to a short path, e.g. `%TEMP%\isolate-target`.
 - **`.gitconfig` and other files directly in your home folder** are not linked into profiles (only folders are).
 
 ## Version
-0.2.0
+0.2.1
