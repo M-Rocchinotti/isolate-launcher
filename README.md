@@ -44,7 +44,8 @@ Windows apps (incl. Electron/Chromium apps like Discord and Claude) find AppData
 - **Store apps** (e.g. Claude) can't be started directly from `WindowsApps`; the launcher uses the app's execution alias (e.g. `claude-desktop.exe`). Store apps without an alias start the normal Windows way only (no profiles/admin).
 - **Store app helpers:** the profile's `AppData\Local\Microsoft\WindowsApps` is a link to your real one, so Store apps still find their own helper programs (e.g. Claude's SSH sign-in helper `claude-ssh-askpass.exe`).
 - **Admin:** the launcher restarts itself elevated, which then sets up the profile and starts the app, so the app gets both admin rights and the profile.
-- **Delete profile** removes the junctions as links first; your real folders are never touched (covered by a test).
+- **Sharing one data folder on purpose:** replace a folder in the profile's AppData with a junction to the real one, e.g. Claude's session list: `mklink /J "<profile>/AppData/Roaming/Claude/claude-code-sessions" "<normal Claude data>/claude-code-sessions"`. Both Claude windows then list the same sessions; scheduled tasks live in that folder too, so they can fire in both windows.
+- **Delete profile** removes all links (at any depth) as links first; your real folders are never touched (covered by a test).
 
 ## Projektstruktur
 - `src/main.rs` — entry: window without arguments, command line with arguments

@@ -157,22 +157,30 @@ pub fn remove(root: &Path, name: &str) -> Result<(), String> {
         return Err(format!("profile '{name}' does not exist"));
     }
     // Remove the links first, explicitly, so nothing can ever follow them.
-    let mut candidates = vec![store_aliases(&dir)];
-    if let Ok(entries) = fs::read_dir(&dir) {
-        candidates.extend(entries.filter_map(Result::ok).map(|e| e.path()));
-    }
-    for path in candidates {
-        let is_link = fs::symlink_metadata(&path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_link {
-            fs::remove_dir(&path)
-                .map_err(|e| format!("cannot remove link {}: {e}", path.display()))?;
-        }
-    }
+    remove_links(&dir)?;
     fs::remove_dir_all(&dir).map_err(|e| {
         format!("cannot delete {}: {e} (is a program still running in it?)", dir.display())
     })
+}
+
+/// Removes every link below `dir` as a link, at any depth, without entering
+/// it. Besides the links made by `prepare` this covers links added by hand,
+/// e.g. a profile's `Claude\claude-code-sessions` pointing at the normal one.
+fn remove_links(dir: &Path) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for path in entries.filter_map(Result::ok).map(|e| e.path()) {
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            fs::remove_dir(&path)
+                .or_else(|_| fs::remove_file(&path))
+                .map_err(|e| format!("cannot remove link {}: {e}", path.display()))?;
+        } else if meta.is_dir() {
+            remove_links(&path)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -254,6 +262,27 @@ mod tests {
         remove(&root, "p1").unwrap();
         assert!(!profile.exists());
         assert_eq!(fs::read(real_aliases.join("app-helper.exe")).unwrap(), b"alias");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn remove_keeps_targets_of_links_added_by_hand() {
+        let base = temp("deep-link");
+        let home = base.join("home");
+        let shared = base.join("shared-sessions");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("session.json"), b"chat").unwrap();
+        let root = base.join("profiles");
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        let app_data = profile.join("AppData").join("Roaming").join("App");
+        fs::create_dir_all(&app_data).unwrap();
+        create_junction(&app_data.join("sessions"), &shared).unwrap();
+
+        remove(&root, "p1").unwrap();
+        assert!(!profile.exists());
+        assert_eq!(fs::read(shared.join("session.json")).unwrap(), b"chat");
         fs::remove_dir_all(&base).unwrap();
     }
 
