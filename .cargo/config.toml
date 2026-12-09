@@ -1,0 +1,4 @@
+# Links the C runtime into isolate.exe, so it runs on any Windows PC without
+# the Visual C++ Redistributable and loads no vcruntime DLL from its folder.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
