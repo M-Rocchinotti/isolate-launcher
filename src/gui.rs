@@ -13,13 +13,16 @@ use eframe::egui::{
     TextureOptions, Ui, UiBuilder, Vec2,
 };
 
-use crate::apps::App;
-use crate::launch::{self, Request, Started};
-use crate::{profile, win};
+use crate::apps::App; // from apps.rs: installed programs
+use crate::launch::{self, Request, Started, Target}; // from launch.rs: starts programs
+use crate::profile; // from profile.rs: profile folders
+use crate::shortcut; // from shortcut.rs: Desktop shortcuts
+use crate::win; // from win.rs: icons, file dialog, settings, message box
 
 const ROW_HEIGHT: f32 = 48.0;
 const ICON_SIZE: i32 = 64; // pixels requested from Windows (sharp on high-DPI)
 
+/// Opens the launcher window and runs it until it is closed.
 pub fn run() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -30,7 +33,11 @@ pub fn run() -> ExitCode {
     };
     match eframe::run_native("Isolate Launcher", options, Box::new(|cc| Ok(Box::new(Launcher::new(cc))))) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::from(1),
+        Err(e) => {
+            // Usually a graphics driver problem; without this the window just never appears.
+            win::show_error("Isolate Launcher", &format!("The window could not open: {e}\n\nThe command line still works: isolate --help"));
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -53,6 +60,7 @@ struct Theme {
 }
 
 impl Theme {
+    /// Colours for Windows' "Transparency effects" on (glass) or off (opaque).
     fn new(transparent: bool) -> Self {
         let white = |a: u8| Color32::from_white_alpha(a);
         Theme {
@@ -71,6 +79,8 @@ impl Theme {
     }
 }
 
+/// Fonts (Segoe UI), dark glass colours and spacing; `animate` = false
+/// turns animations off (Windows "Animation effects").
 fn setup_style(ctx: &egui::Context, theme: &Theme, animate: bool) {
     // Segoe UI like the rest of Windows (falls back to egui's font if missing).
     let mut fonts = FontDefinitions::default();
@@ -126,23 +136,27 @@ fn setup_style(ctx: &egui::Context, theme: &Theme, animate: bool) {
     });
 }
 
+/// Segoe UI Semibold at `size` points (headings).
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
 // ---------------------------------------------------------------- state
 
+/// Results from background threads to the window.
 enum Msg {
     Apps(Result<Vec<App>, String>),
     Icon(String, usize, usize, Vec<u8>),
     Picked(PathBuf),
 }
 
+/// Message under the Launch button (green, or red for errors).
 struct Status {
     text: String,
     error: bool,
 }
 
+/// Everything the window shows and remembers.
 struct Launcher {
     theme: Theme,
     rx: Receiver<Msg>,
@@ -157,14 +171,33 @@ struct Launcher {
     profiles: Vec<String>,
     profile: Option<String>,
     new_profile: String,
-    confirm_delete: bool,
+    /// Profile whose "Delete" was clicked once; a second click deletes it.
+    confirm_delete: Option<String>,
     admin: bool,
     elevated: bool,
     status: Option<Status>,
     first_frame: bool,
+    /// Whether the window had the keyboard focus last frame.
+    was_focused: bool,
+}
+
+/// What the Launch and Desktop-shortcut buttons act on.
+struct Selection {
+    app: App,
+    target: Target,
+    profile: Option<String>,
+    admin: bool,
+}
+
+impl Selection {
+    /// The launch request for this selection.
+    fn request(&self) -> Request<'_> {
+        Request { target: &self.target, profile: self.profile.as_deref(), admin: self.admin }
+    }
 }
 
 impl Launcher {
+    /// Sets up the style and starts finding apps and loading icons in the background.
     fn new(cc: &eframe::CreationContext) -> Self {
         let theme = Theme::new(win::transparency_enabled());
         setup_style(&cc.egui_ctx, &theme, win::animations_enabled());
@@ -194,14 +227,16 @@ impl Launcher {
             profiles: profile::list(&profile::root()),
             profile: None,
             new_profile: String::new(),
-            confirm_delete: false,
+            confirm_delete: None,
             admin: false,
             elevated: win::is_elevated(),
             status: None,
             first_frame: true,
+            was_focused: true,
         }
     }
 
+    /// Takes in results from the background threads (apps, icons, picked file).
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -241,6 +276,7 @@ impl Launcher {
         }
     }
 
+    /// Shows `text` under the Launch button.
     fn set_status(&mut self, text: impl Into<String>, error: bool) {
         self.status = Some(Status { text: text.into(), error });
     }
@@ -265,64 +301,119 @@ impl Launcher {
         hits.into_iter().map(|(_, i)| i).collect()
     }
 
-    fn launch_selected(&mut self) {
-        let Some(app) = self.selected.and_then(|i| self.apps.get(i)).cloned() else {
-            return self.set_status("Choose a program first.", true);
-        };
-        let profile_name = self.profile.clone().filter(|_| app.can_isolate());
-        let profile = profile_name.as_deref();
+    /// The selected app with the profile and admin choice that apply to it
+    /// (apps Windows starts itself get neither), or why there is none.
+    fn selection(&self) -> Result<Selection, String> {
+        let app = self
+            .selected
+            .and_then(|i| self.apps.get(i))
+            .cloned()
+            .ok_or("Choose a program first.")?;
+        let profile = self.profile.clone().filter(|_| app.can_isolate());
         let admin = self.admin && app.can_isolate();
-        let Some(target) = app.launch_target(profile.is_some() || admin) else {
-            return self.set_status(format!("{} cannot be started from here.", app.name), true);
+        let target = app
+            .launch_target(profile.is_some() || admin)
+            .ok_or_else(|| format!("{} cannot be started from here.", app.name))?;
+        Ok(Selection { app, target, profile, admin })
+    }
+
+    /// Starts the selected app and reports the result.
+    fn launch_selected(&mut self) {
+        let selection = match self.selection() {
+            Ok(selection) => selection,
+            Err(e) => return self.set_status(e, true),
         };
-        match launch::launch(&Request { target: &target, profile, admin }) {
+        match launch::launch(&selection.request()) {
             Ok(started) => {
-                let mut msg = format!("Started {}", app.name);
-                if let Some(p) = profile {
+                // explorer.exe hands Store/system apps to the normal shell,
+                // so those never get this launcher's admin rights.
+                let via_shell = selection.target.exe.as_path() == std::path::Path::new("explorer.exe");
+                let mut msg = format!("Started {}", selection.app.name);
+                if let Some(p) = &selection.profile {
                     msg += &format!(" in profile '{p}'");
                 }
                 if matches!(started, Started::Elevated) {
                     msg += " as administrator — confirm the Windows prompt";
-                } else if admin || self.elevated {
+                } else if selection.admin || (self.elevated && !via_shell) {
                     msg += " as administrator";
                 }
                 self.set_status(msg, false);
-                if profile.is_some() {
-                    self.profiles = profile::list(&profile::root());
+                if selection.profile.is_some() {
+                    self.refresh_profiles();
                 }
             }
             Err(e) => self.set_status(e, true),
         }
     }
 
-    fn create_profile(&mut self) {
-        let name = self.new_profile.trim().to_string();
-        let result = profile::dir(&profile::root(), &name)
-            .and_then(|d| std::fs::create_dir_all(&d).map_err(|e| e.to_string()));
+    /// Puts a Desktop shortcut for the current choice (app + profile/admin).
+    fn create_shortcut(&mut self) {
+        let result = self
+            .selection()
+            .and_then(|s| shortcut::create_on_desktop(&s.app.name, &s.request()));
         match result {
-            Ok(()) => {
-                self.profiles = profile::list(&profile::root());
-                self.profile = Some(name.clone());
-                self.new_profile.clear();
-                self.set_status(format!("Profile '{name}' created — the first start shows the app's login."), false);
+            Ok(path) => {
+                let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                self.set_status(format!("Desktop shortcut '{name}' created."), false);
             }
             Err(e) => self.set_status(e, true),
         }
     }
 
-    fn delete_profile(&mut self) {
-        let Some(name) = self.profile.clone() else { return };
-        match profile::remove(&profile::root(), &name) {
+    /// Reloads the profile list (profiles may change outside the window)
+    /// and forgets a selected profile that no longer exists.
+    fn refresh_profiles(&mut self) {
+        self.profiles = profile::list(&profile::root());
+        if self.profile.as_ref().is_some_and(|p| !self.profiles.contains(p)) {
+            self.profile = None;
+        }
+    }
+
+    /// Creates the profile typed in the "New profile" field and selects it.
+    fn create_profile(&mut self) {
+        let name = self.new_profile.trim().to_string();
+        let dir = match profile::dir(&profile::root(), &name) {
+            Ok(dir) => dir,
+            Err(e) => return self.set_status(e, true),
+        };
+        let existed = dir.is_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return self.set_status(format!("cannot create {}: {e}", dir.display()), true);
+        }
+        self.refresh_profiles();
+        self.profile = Some(name.clone());
+        self.new_profile.clear();
+        if existed {
+            self.set_status(format!("Profile '{name}' already exists — selected it."), false);
+        } else {
+            self.set_status(format!("Profile '{name}' created — the first start shows the app's login."), false);
+        }
+    }
+
+    /// Deletes the selected profile (after the second click on "Delete").
+    fn delete_profile(&mut self, name: &str) {
+        match profile::remove(&profile::root(), name) {
             Ok(()) => {
-                self.profile = None;
-                self.profiles = profile::list(&profile::root());
+                self.refresh_profiles();
                 self.set_status(format!("Deleted profile '{name}'. Your own files were not touched."), false);
             }
             Err(e) => self.set_status(e, true),
         }
-        self.confirm_delete = false;
+        self.confirm_delete = None;
     }
 
+    /// Opens the selected profile's folder in Explorer.
+    fn open_profile_folder(&mut self, name: &str) {
+        let result = profile::dir(&profile::root(), name).and_then(|dir| {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            Command::new("explorer.exe").arg(&dir).spawn().map(|_| ()).map_err(|e| e.to_string())
+        });
+        if let Err(e) = result {
+            self.set_status(format!("cannot open the profile folder: {e}"), true);
+        }
+    }
+
+    /// Opens the Windows file dialog on a background thread (it blocks).
     fn browse(&self, ctx: &egui::Context) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -341,10 +432,10 @@ fn spawn_icon_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
     thread::spawn(move || {
         win::com_init();
         for (n, source) in req_rx.into_iter().enumerate() {
-            if let Some((w, h, rgba)) = win::icon_rgba(&source, ICON_SIZE) {
-                if tx.send(Msg::Icon(source, w, h, rgba)).is_err() {
-                    return;
-                }
+            if let Some((w, h, rgba)) = win::icon_rgba(&source, ICON_SIZE)
+                && tx.send(Msg::Icon(source, w, h, rgba)).is_err()
+            {
+                return; // window closed
             }
             if n % 16 == 0 {
                 ctx.request_repaint();
@@ -357,9 +448,16 @@ fn spawn_icon_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
 // ---------------------------------------------------------------- drawing
 
 impl eframe::App for Launcher {
+    /// Draws one frame: header, app list on the left, details on the right.
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
+        // Back in the window: profiles may have been added or removed meanwhile.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.refresh_profiles();
+        }
+        self.was_focused = focused;
         if self.loading {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -395,6 +493,7 @@ impl eframe::App for Launcher {
 }
 
 impl Launcher {
+    /// Keyboard: ↑/↓ select, Enter launches (or creates the typed profile), Esc clears.
     fn handle_keys(&mut self, ctx: &egui::Context, filtered: &[usize]) {
         let (down, up, enter, esc) = ctx.input_mut(|i| {
             (
@@ -416,7 +515,7 @@ impl Launcher {
         }
         if esc {
             self.search.clear();
-            self.confirm_delete = false;
+            self.confirm_delete = None;
         }
         if enter {
             if ctx.memory(|m| m.has_focus(Id::new("new-profile"))) {
@@ -427,6 +526,7 @@ impl Launcher {
         }
     }
 
+    /// Paints a frosted-glass card (shadow, fill, border, top highlight) at `rect`.
     fn glass_card(&self, ui: &Ui, rect: Rect) {
         let t = &self.theme;
         let painter = ui.painter();
@@ -442,6 +542,7 @@ impl Launcher {
         );
     }
 
+    /// Title, subtitle, Browse… button and the administrator badge.
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             ui.vertical(|ui| {
@@ -463,6 +564,7 @@ impl Launcher {
         });
     }
 
+    /// Search field and the scrollable list of matching apps.
     fn list(&mut self, ui: &mut Ui, filtered: &[usize]) {
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.search)
@@ -524,13 +626,14 @@ impl Launcher {
         });
         if let Some(idx) = clicked {
             self.selected = Some(idx);
-            self.confirm_delete = false;
+            self.confirm_delete = None;
         }
         if double_clicked {
             self.launch_selected();
         }
     }
 
+    /// The app's icon, or a grey placeholder while it is still loading.
     fn paint_icon(&self, ui: &Ui, source: &str, rect: Rect) {
         match self.icons.get(source) {
             Some(tex) => {
@@ -542,6 +645,7 @@ impl Launcher {
         }
     }
 
+    /// Right card: selected app, profile, permissions, Launch and shortcut.
     fn details(&mut self, ui: &mut Ui) {
         let t = &self.theme;
         let (text_dim, accent, danger, success) = (t.text_dim, t.accent, t.danger, t.success);
@@ -592,18 +696,18 @@ impl Launcher {
             if let Some(p) = self.profile.clone() {
                 ui.horizontal(|ui| {
                     if ui.button("Open folder").clicked() {
-                        if let Ok(dir) = profile::dir(&profile::root(), &p) {
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = Command::new("explorer.exe").arg(dir).spawn();
-                        }
+                        self.open_profile_folder(&p);
                     }
-                    let delete_text = if self.confirm_delete { "Click again to delete" } else { "Delete profile" };
+                    // The confirmation belongs to this profile only: switching
+                    // profiles in between never deletes the other one.
+                    let armed = self.confirm_delete.as_deref() == Some(p.as_str());
+                    let delete_text = if armed { "Click again to delete" } else { "Delete profile" };
                     let delete = egui::Button::new(RichText::new(delete_text).color(danger));
                     if ui.add(delete).on_hover_text("Removes this profile's logins and cache. Your own files stay.").clicked() {
-                        if self.confirm_delete {
-                            self.delete_profile();
+                        if armed {
+                            self.delete_profile(&p);
                         } else {
-                            self.confirm_delete = true;
+                            self.confirm_delete = Some(p.clone());
                         }
                     }
                 });
@@ -646,14 +750,26 @@ impl Launcher {
             if ui.add(button).on_hover_text("Enter").clicked() {
                 self.launch_selected();
             }
+            let shortcut_useful = can_isolate && (self.profile.is_some() || self.admin);
+            let shortcut_button = egui::Button::new("Desktop shortcut").min_size(Vec2::new(ui.available_width(), 32.0));
+            if ui
+                .add_enabled(shortcut_useful, shortcut_button)
+                .on_hover_text("Puts a shortcut on your Desktop that starts this app with this profile / as administrator.")
+                .on_disabled_hover_text("Choose a profile or 'Run as administrator' first.")
+                .clicked()
+            {
+                self.create_shortcut();
+            }
         });
     }
 }
 
+/// Small grey caps heading above a section of the details card.
 fn section_title(ui: &mut Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).font(semibold(11.0)).color(color));
 }
 
+/// Wrapped grey explanation text.
 fn hint(ui: &mut Ui, text: &str, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
 }

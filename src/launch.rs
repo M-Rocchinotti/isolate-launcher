@@ -5,8 +5,10 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 
-use crate::{profile, win};
+use crate::profile; // from profile.rs: profile folders and their environment
+use crate::win; // from win.rs: elevation check and UAC start
 
+/// A program to start, as a Start-menu shortcut describes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub exe: PathBuf,
@@ -15,6 +17,7 @@ pub struct Target {
     pub cwd: Option<PathBuf>,
 }
 
+/// What to start and how.
 pub struct Request<'a> {
     pub target: &'a Target,
     /// `None` = no isolation (the app uses your normal data and login).
@@ -22,31 +25,51 @@ pub struct Request<'a> {
     pub admin: bool,
 }
 
+/// Result of a launch.
 pub enum Started {
     Process(Child),
     /// Handed to a new elevated copy of this launcher (UAC prompt).
     Elevated,
 }
 
+/// Starts `req`: directly, or through an elevated copy of isolate when
+/// administrator rights are needed and this process doesn't have them.
 pub fn launch(req: &Request) -> Result<Started, String> {
     if req.admin && !win::is_elevated() {
         // Elevate a copy of this launcher, which then sets up the profile and
         // starts the program. The program inherits the admin rights and the
         // profile environment, which a direct "runas" would not pass on.
+        // `--admin` is left out so the copy can never ask for UAC again.
         let me = env::current_exe().map_err(|e| format!("cannot find launcher: {e}"))?;
-        win::run_as_admin(&me, &elevated_args(req), None)?;
+        win::run_as_admin(&me, &command_line(req, false), None)?;
         return Ok(Started::Elevated);
     }
+    let t = req.target;
+    command(req)?
+        .spawn()
+        .map(Started::Process)
+        .map_err(|e| spawn_error(t, &e))
+}
 
+/// The process to start for `req`, with the environment of its profile, or of
+/// the real home when isolate itself runs inside a profile and `req` wants
+/// the normal data ("Normal" must not inherit isolate's own profile).
+fn command(req: &Request) -> Result<Command, String> {
     let t = req.target;
     let mut cmd = Command::new(&t.exe);
     if !t.args.trim().is_empty() {
         cmd.raw_arg(&t.args);
     }
-    if let Some(name) = req.profile {
-        let dir = profile::dir(&profile::root(), name)?;
-        profile::prepare(&dir, &profile::real_home())?;
-        cmd.envs(profile::env_vars(&dir));
+    match req.profile {
+        Some(name) => {
+            let dir = profile::dir(&profile::root(), name)?;
+            profile::prepare(&dir, &profile::real_home())?;
+            cmd.envs(profile::env_vars(&dir));
+        }
+        None if profile::running_in_profile() => {
+            cmd.envs(profile::env_vars(&profile::real_home()));
+        }
+        None => {}
     }
     let cwd = t
         .cwd
@@ -56,15 +79,28 @@ pub fn launch(req: &Request) -> Result<Started, String> {
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    cmd.spawn()
-        .map(Started::Process)
-        .map_err(|e| format!("cannot start {}: {e}", t.exe.display()))
+    Ok(cmd)
 }
 
-/// Command line for the elevated launcher copy (see `cli`).
-fn elevated_args(req: &Request) -> String {
+/// Readable message for a failed start, with a hint for the common cases.
+fn spawn_error(t: &Target, e: &std::io::Error) -> String {
+    let hint = match e.raw_os_error() {
+        Some(2) | Some(3) => " — the program was moved or uninstalled",
+        Some(193) => " — not a Windows program (pick an .exe or a shortcut)",
+        Some(740) => " — it needs administrator rights: tick 'Run as administrator'",
+        _ => "",
+    };
+    format!("cannot start {}: {e}{hint}", t.exe.display())
+}
+
+/// `isolate run …` arguments that repeat `req`: for the elevated copy of the
+/// launcher and for Desktop shortcuts. `with_admin` adds `--admin`.
+pub fn command_line(req: &Request, with_admin: bool) -> String {
     let t = req.target;
     let mut parts = vec!["run".to_string()];
+    if with_admin && req.admin {
+        parts.push("--admin".into());
+    }
     if let Some(cwd) = &t.cwd {
         parts.push("--cwd".into());
         parts.push(quote(&cwd.display().to_string()));
@@ -134,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn elevated_args_roundtrip() {
+    fn command_line_roundtrip() {
         let target = Target {
             exe: PathBuf::from("C:\\Users\\me\\AppData\\Local\\Discord\\Update.exe"),
             args: "--processStart \"Discord.exe\"".into(),
@@ -142,10 +178,20 @@ mod tests {
         };
         let req = Request { target: &target, profile: Some("work"), admin: true };
         assert_eq!(
-            split(&elevated_args(&req)),
+            split(&command_line(&req, false)),
             ["run", "--cwd", "C:\\My Dir\\", "--args", "--processStart \"Discord.exe\"", "work", "C:\\Users\\me\\AppData\\Local\\Discord\\Update.exe"]
         );
+        assert_eq!(split(&command_line(&req, true))[1], "--admin");
         let req = Request { target: &target, profile: None, admin: true };
-        assert!(split(&elevated_args(&req)).contains(&"none".to_string()));
+        assert!(split(&command_line(&req, false)).contains(&"none".to_string()));
+    }
+
+    #[test]
+    fn missing_program_gives_a_hint() {
+        let target = Target { exe: PathBuf::from("C:\\nowhere\\gone.exe"), args: String::new(), cwd: None };
+        let Err(msg) = launch(&Request { target: &target, profile: None, admin: false }) else {
+            panic!("started a missing program");
+        };
+        assert!(msg.contains("moved or uninstalled"), "{msg}");
     }
 }

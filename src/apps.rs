@@ -7,10 +7,13 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::launch::Target;
+use crate::launch::Target; // from launch.rs: a program to start
+use crate::profile; // from profile.rs: the real home folder
+use crate::shortcut; // from shortcut.rs: reads .lnk files
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// One entry of the launcher's list.
 #[derive(Clone, Debug)]
 pub struct App {
     pub name: String,
@@ -25,6 +28,7 @@ pub struct App {
 }
 
 impl App {
+    /// True if the app can be started directly, so profiles and admin work.
     pub fn can_isolate(&self) -> bool {
         self.target.is_some()
     }
@@ -48,7 +52,7 @@ impl App {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
         let target = if is_lnk {
-            let s = crate::win::read_shortcut(path)?;
+            let s = shortcut::read(path)?;
             Target { exe: s.target, args: s.args, cwd: s.cwd }
         } else {
             if !path.is_file() {
@@ -70,10 +74,13 @@ impl App {
 }
 
 /// Lists installed programs. Takes about a second (runs PowerShell once).
+/// PowerShell gets the real home's environment, so your own Start-menu
+/// shortcuts are found even when isolate itself runs inside a profile.
 pub fn discover() -> Result<Vec<App>, String> {
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
         .arg(encode_command(DISCOVER_SCRIPT))
+        .envs(profile::env_vars(&profile::real_home()))
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("cannot run PowerShell: {e}"))?;
@@ -87,6 +94,7 @@ pub fn discover() -> Result<Vec<App>, String> {
     Ok(apps)
 }
 
+/// Turns the script's output into apps, A–Z, one entry per name.
 /// Rows: kind, name, exe, args, cwd, app_id, icon_source (tab-separated).
 fn parse(text: &str) -> Vec<App> {
     let mut seen_names = HashSet::new();
@@ -142,6 +150,7 @@ fn encode_command(script: &str) -> String {
     out
 }
 
+/// Prints one tab-separated row per Start-menu entry (see `parse`).
 const DISCOVER_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8

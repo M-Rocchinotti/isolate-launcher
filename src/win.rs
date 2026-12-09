@@ -1,9 +1,12 @@
-//! Thin wrappers around the Windows APIs the launcher needs.
+//! Thin wrappers around the Windows APIs the launcher needs: elevation,
+//! the real home and Desktop folders, icons, the file dialog, message boxes
+//! and the user's display settings. Shortcuts live in `shortcut.rs`,
+//! junctions in `junction.rs`.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -11,20 +14,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItemImageFactory, IShellLinkW,
-    SHCreateItemFromParsingName, ShellExecuteExW, ShellLink, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    FileOpenDialog, GetUserProfileDirectoryW, IFileOpenDialog, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath, ShellExecuteExW, FOLDERID_Desktop,
+    KF_FLAG_DEFAULT, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    MessageBoxW, SystemParametersInfoW, MB_ICONERROR, MB_OK, SPI_GETCLIENTAREAANIMATION,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 /// Initializes COM for the current thread (safe to call more than once).
@@ -81,41 +83,41 @@ pub fn run_as_admin(exe: &Path, params: &str, cwd: Option<&Path>) -> Result<(), 
     })
 }
 
-/// A Windows shortcut (.lnk) resolved to what it starts.
-pub struct Shortcut {
-    pub target: PathBuf,
-    pub args: String,
-    pub cwd: Option<PathBuf>,
-}
-
-pub fn read_shortcut(lnk: &Path) -> Result<Shortcut, String> {
-    com_init();
-    let err = |e: windows::core::Error| format!("cannot read shortcut {}: {}", lnk.display(), e.message());
+/// The user's real home folder (e.g. `C:\Users\me`) as Windows records it
+/// for this account. Unlike `%USERPROFILE%`, a profile can't redirect it.
+pub fn real_home_dir() -> Option<PathBuf> {
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(err)?;
-        link.cast::<IPersistFile>()
-            .map_err(err)?
-            .Load(&HSTRING::from(lnk.as_os_str()), STGM_READ)
-            .map_err(err)?;
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
         let mut buf = [0u16; 1024];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).map_err(err)?;
-        let target = from_wide(&buf);
-        link.GetArguments(&mut buf).map_err(err)?;
-        let args = from_wide(&buf);
-        link.GetWorkingDirectory(&mut buf).map_err(err)?;
-        let cwd = from_wide(&buf);
-        if target.is_empty() {
-            return Err(format!("{} does not point to a program", lnk.display()));
-        }
-        Ok(Shortcut {
-            target: PathBuf::from(target),
-            args,
-            cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
-        })
+        let mut len = buf.len() as u32;
+        let found = GetUserProfileDirectoryW(token, Some(PWSTR(buf.as_mut_ptr())), &mut len).is_ok();
+        let _ = CloseHandle(token);
+        found.then(|| PathBuf::from(from_wide(&buf))).filter(|p| p.is_dir())
     }
 }
 
-fn from_wide(buf: &[u16]) -> String {
+/// The user's Desktop folder (follows OneDrive or other redirection).
+pub fn desktop_dir() -> Result<PathBuf, String> {
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("cannot find the Desktop folder: {}", e.message()))?;
+        let text = path.to_string();
+        CoTaskMemFree(Some(path.0 as *const c_void));
+        text.map(PathBuf::from).map_err(|e| format!("cannot read the Desktop path: {e}"))
+    }
+}
+
+/// Shows an error in a Windows message box: for errors that would otherwise
+/// go unseen (no console window, or the launcher window failed to open).
+pub fn show_error(title: &str, text: &str) {
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONERROR);
+    }
+}
+
+/// Text from a NUL-terminated UTF-16 buffer filled in by a Windows API.
+pub fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
@@ -135,6 +137,8 @@ pub fn icon_rgba(source: &str, size: i32) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
+/// Copies a Windows bitmap into RGBA bytes (width, height, pixels); icons
+/// without an alpha channel become fully opaque.
 unsafe fn bitmap_rgba(bitmap: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
     let mut bm = BITMAP::default();
     let got = unsafe {
@@ -188,7 +192,8 @@ unsafe fn bitmap_rgba(bitmap: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
     Some((w as usize, h as usize, pixels))
 }
 
-/// Windows "Open" dialog for picking any program or shortcut.
+/// Windows "Open" dialog for picking any program or shortcut;
+/// `None` if the user cancels.
 pub fn pick_program() -> Option<PathBuf> {
     com_init();
     unsafe {
@@ -236,6 +241,7 @@ pub fn animations_enabled() -> bool {
     }
 }
 
+/// A DWORD value from HKEY_CURRENT_USER, `None` if it doesn't exist.
 fn read_dword(key: &str, value: &str) -> Option<u32> {
     let mut data = 0u32;
     let mut len = size_of::<u32>() as u32;
