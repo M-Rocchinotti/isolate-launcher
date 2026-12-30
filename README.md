@@ -88,3 +88,6 @@ Windows apps (incl. Electron/Chromium apps like Discord and Claude) find AppData
 
 ## Version
 1.0.1 — see `CHANGELOG.md`
+
+## License
+MIT, see `LICENSE`.
