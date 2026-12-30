@@ -404,3 +404,12 @@ fn a_profile_being_deleted_cannot_be_started_or_created() {
     h.launcher.create_profile();
     assert!(h.shows("still being deleted"));
 }
+
+#[test]
+fn animation_effects_off_also_stops_the_list_from_gliding() {
+    let ctx = egui::Context::default();
+    setup_style(&ctx, &Theme::new(true), false);
+    let style = ctx.style_of(egui::Theme::Dark);
+    assert_eq!(style.animation_time, 0.0);
+    assert_eq!(style.scroll_animation, egui::style::ScrollAnimation::none());
+}

@@ -109,6 +109,9 @@ fn setup_style(ctx: &egui::Context, theme: &Theme, animate: bool) {
     ctx.set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.animation_time = if animate { 0.12 } else { 0.0 };
+        if !animate {
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        }
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(14.0, 7.0);
         style.spacing.interact_size.y = 32.0;
