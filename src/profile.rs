@@ -38,10 +38,10 @@ pub fn real_home() -> PathBuf {
 }
 
 /// True when this process itself was started in a profile (its
-/// `%USERPROFILE%` is not the real home folder).
+/// `%USERPROFILE%` is not the real home folder, or missing).
 pub fn running_in_profile() -> bool {
     let current = env::var_os("USERPROFILE").map(PathBuf::from);
-    current.is_some_and(|c| !same_path(&c, &real_home()))
+    current.is_none_or(|c| !same_path(&c, &real_home()))
 }
 
 /// Compares two paths the Windows way (case-insensitive, `\` = `/`).
