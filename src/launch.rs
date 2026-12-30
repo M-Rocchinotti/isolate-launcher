@@ -184,8 +184,13 @@ mod tests {
             cwd: Some(PathBuf::from("C:\\My Dir\\")),
         };
         let req = Request { target: &target, profile: Some("work"), admin: true };
+        // `--home` is only there when ISOLATE_HOME is set for the test run.
+        let mut words = split(&command_line(&req, false));
+        if let Some(i) = words.iter().position(|w| w == "--home") {
+            words.drain(i..i + 2);
+        }
         assert_eq!(
-            split(&command_line(&req, false)),
+            words,
             ["run", "--cwd", "C:\\My Dir\\", "--args", "--processStart \"Discord.exe\"", "work", "C:\\Users\\me\\AppData\\Local\\Discord\\Update.exe"]
         );
         assert_eq!(split(&command_line(&req, true))[1], "--admin");
