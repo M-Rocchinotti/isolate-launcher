@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,17 +90,37 @@ pub fn discover() -> Result<Vec<App>, String> {
         .arg(encode_command(DISCOVER_SCRIPT))
         .envs(profile::env_vars(&profile::real_home()))
         .creation_flags(CREATE_NO_WINDOW);
-    let (stdout, stderr) = output_with_timeout(cmd, DISCOVER_TIMEOUT)?;
+    search(cmd, DISCOVER_TIMEOUT)
+}
+
+/// Runs the search command and reads its rows; fails if it did not finish,
+/// so a killed or crashed search never passes for the full list.
+fn search(cmd: Command, limit: Duration) -> Result<Vec<App>, String> {
+    let (status, stdout, stderr) = output_with_timeout(cmd, limit)?;
+    if !status.success() {
+        return Err(format!("the program search stopped before it finished ({status}){}", error_text(&stderr)));
+    }
     let apps = parse(&String::from_utf8_lossy(&stdout));
     if apps.is_empty() {
-        return Err(format!("no programs found: {}", String::from_utf8_lossy(&stderr).trim()));
+        return Err(format!("no programs found{}", error_text(&stderr)));
     }
     Ok(apps)
 }
 
-/// Runs `cmd` and returns its (stdout, stderr); stops it after `limit`, so a
+/// PowerShell's error output as a short ": …" for a message, empty if there
+/// is nothing readable (its XML progress records are dropped).
+fn error_text(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.split("#< CLIXML").next().unwrap_or_default().trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    format!(": {}", text.chars().take(300).collect::<String>())
+}
+
+/// Runs `cmd` and returns how it ended and its (stdout, stderr); stops it after `limit`, so a
 /// hanging PowerShell can never leave the launcher loading forever.
-fn output_with_timeout(mut cmd: Command, limit: Duration) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn output_with_timeout(mut cmd: Command, limit: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -118,9 +138,9 @@ fn output_with_timeout(mut cmd: Command, limit: Duration) -> Result<(Vec<u8>, Ve
     let stdout = read_all(Box::new(child.stdout.take().ok_or("no output pipe")?));
     let stderr = read_all(Box::new(child.stderr.take().ok_or("no error pipe")?));
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > limit => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -129,8 +149,8 @@ fn output_with_timeout(mut cmd: Command, limit: Duration) -> Result<(Vec<u8>, Ve
             Ok(None) => thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(format!("PowerShell failed: {e}")),
         }
-    }
-    Ok((stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default()))
+    };
+    Ok((status, stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default()))
 }
 
 /// Turns the script's output into apps, A–Z. Listed once: the same program
@@ -241,6 +261,8 @@ Get-StartApps | ForEach-Object {
   }
   Row $kind $_.Name $exe '' '' $id "shell:AppsFolder\$id"
 }
+# Reached the end: anything else counts as an unfinished search.
+exit 0
 "#;
 
 #[cfg(test)]
@@ -280,7 +302,7 @@ mod tests {
         let cmd_exe = win::windows_program("System32\\cmd.exe");
         let mut fast = Command::new(&cmd_exe);
         fast.args(["/c", "echo hello"]).creation_flags(CREATE_NO_WINDOW);
-        let (out, _) = output_with_timeout(fast, Duration::from_secs(10)).unwrap();
+        let (_, out, _) = output_with_timeout(fast, Duration::from_secs(10)).unwrap();
         assert!(String::from_utf8_lossy(&out).contains("hello"));
 
         let mut slow = Command::new(&cmd_exe);
@@ -316,5 +338,23 @@ mod tests {
                     shell\tPython\t\t\t\tC:\\a\\python.exe\tshell:AppsFolder\\x\n";
         let details: Vec<_> = parse(text).into_iter().map(|a| a.detail).collect();
         assert_eq!(details, ["C:\\a\\python.exe", "C:\\b\\python.exe", "Store app · no profiles"]);
+    }
+
+    #[test]
+    fn a_broken_off_search_is_an_error_and_its_message_is_short() {
+        let rows = std::env::temp_dir().join(format!("isolate-rows-{}.txt", std::process::id()));
+        std::fs::write(&rows, "lnk\tA\tC:\\a.exe\t\t\t\tC:\\a.lnk\r\n").unwrap();
+        let run = |tail: &str| {
+            let mut c = Command::new(win::windows_program("System32\\cmd.exe"));
+            c.raw_arg(format!("/d /c type \"{}\"{tail}", rows.display())).creation_flags(CREATE_NO_WINDOW);
+            search(c, Duration::from_secs(10))
+        };
+        assert_eq!(run("").unwrap().len(), 1);
+        let error = run(" & echo broke 1>&2 & exit 3").unwrap_err();
+        assert!(error.contains("before it finished") && error.contains("broke"), "{error}");
+        std::fs::remove_file(&rows).unwrap();
+
+        assert_eq!(error_text(b"#< CLIXML\r\n<Objs Version=\"1.1\">...</Objs>"), "");
+        assert!(error_text(&[b'x'; 5000]).len() < 310);
     }
 }
