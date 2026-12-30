@@ -1,0 +1,133 @@
+//! Tests of the launcher window: frames are run without a real window, with
+//! made-up key presses, and the profiles folder is always a temp folder.
+
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// A launcher on its own temp profiles folder, plus the egui context.
+struct Harness {
+    launcher: Launcher,
+    ctx: egui::Context,
+    dir: PathBuf,
+    icons: Receiver<String>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Harness {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("isolate-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Never the real profiles: the folder is handed in, not looked up.
+        let root = dir.join("profiles");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let theme = Theme::new(true);
+        setup_style(&ctx, &theme, true);
+        let (tx, rx) = channel();
+        let (icon_tx, icons) = channel();
+        let launcher = Launcher::with_parts(theme, tx, rx, icon_tx, root);
+        let mut h = Harness { launcher, ctx, dir, icons };
+        h.frame(vec![]);
+        h
+    }
+
+    /// Runs one frame and returns all text painted in it.
+    fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(Pos2, String)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 660.0))),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let launcher = &mut self.launcher;
+        let out = self.ctx.run_ui(input, |ui| launcher.frame(ui));
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape
+                && clipped.clip_rect.intersects(t.visual_bounding_rect())
+            {
+                texts.push((t.pos, t.galley.text().to_string()));
+            }
+        }
+        texts
+    }
+
+    fn shows(&mut self, part: &str) -> bool {
+        self.frame(vec![]).iter().any(|(_, t)| t.contains(part))
+    }
+
+    fn found(&mut self, apps: Vec<App>) {
+        self.launcher.tx.send(Msg::Apps(Ok(apps))).unwrap();
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    fn selected_name(&self) -> &str {
+        &self.launcher.apps[self.launcher.selected.unwrap()].name
+    }
+
+    /// An app that adds one line to `<name>.log` each time it is started.
+    fn logging_app(&self, name: &str) -> App {
+        let log = self.dir.join(format!("{name}.log"));
+        let mut a = app(name);
+        a.target = Some(Target {
+            exe: win::windows_program("System32\\cmd.exe"),
+            args: format!("/d /c echo x>>\"{}\"", log.display()),
+            cwd: None,
+        });
+        a
+    }
+
+    fn starts(&self, name: &str) -> usize {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::read_to_string(self.dir.join(format!("{name}.log"))).map_or(0, |s| s.lines().count())
+    }
+}
+
+fn app(name: &str) -> App {
+    App {
+        name: name.into(),
+        detail: format!("C:\\Program Files\\{name}\\app.exe"),
+        target: Some(Target { exe: PathBuf::from("C:\\nowhere\\app.exe"), args: String::new(), cwd: None }),
+        app_id: None,
+        icon_source: name.into(),
+    }
+}
+
+fn key(key: Key, repeat: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE }
+}
+
+fn release(key: Key) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }
+}
+
+#[test]
+fn holding_enter_or_pressing_it_twice_starts_once() {
+    let mut h = Harness::new("enter");
+    let a = h.logging_app("one");
+    h.found(vec![a]);
+    h.frame(vec![key(Key::Enter, false)]);
+    for _ in 0..10 {
+        h.frame(vec![key(Key::Enter, true)]);
+    }
+    h.frame(vec![release(Key::Enter)]);
+    h.frame(vec![key(Key::Enter, false)]);
+    assert_eq!(h.starts("one"), 1);
+}
+
+#[test]
+fn enter_on_a_focused_button_does_not_launch() {
+    let mut h = Harness::new("focus");
+    let a = h.logging_app("one");
+    h.found(vec![a]);
+    h.ctx.memory_mut(|m| m.request_focus(Id::new("some-button")));
+    h.frame(vec![key(Key::Enter, false)]);
+    assert_eq!(h.starts("one"), 0);
+}

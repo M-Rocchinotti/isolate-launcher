@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -21,6 +22,9 @@ use crate::win; // from win.rs: icons, file dialog, settings, message box
 
 const ROW_HEIGHT: f32 = 48.0;
 const ICON_SIZE: i32 = 64; // pixels requested from Windows (sharp on high-DPI)
+/// The same start asked for again this soon is a slip (double-click on
+/// Launch, Enter twice), not a wish for a second copy.
+const SAME_START_GUARD: Duration = Duration::from_secs(1);
 
 /// Opens the launcher window and runs it until it is closed.
 pub fn run() -> ExitCode {
@@ -168,6 +172,8 @@ struct Launcher {
     search: String,
     selected: Option<usize>,
     scroll_to_selected: bool,
+    /// The profiles folder (tests use a temp one).
+    root: PathBuf,
     profiles: Vec<String>,
     profile: Option<String>,
     new_profile: String,
@@ -176,6 +182,8 @@ struct Launcher {
     admin: bool,
     elevated: bool,
     status: Option<Status>,
+    /// What was started last, and when (see `SAME_START_GUARD`).
+    last_start: Option<(String, Instant)>,
     first_frame: bool,
     /// Whether the window had the keyboard focus last frame.
     was_focused: bool,
@@ -213,6 +221,11 @@ impl Launcher {
             });
         }
 
+        Launcher::with_parts(theme, tx, rx, icon_requests, profile::root())
+    }
+
+    /// The window's starting state, with the app list still loading.
+    fn with_parts(theme: Theme, tx: Sender<Msg>, rx: Receiver<Msg>, icon_requests: Sender<String>, root: PathBuf) -> Self {
         Launcher {
             theme,
             rx,
@@ -224,13 +237,15 @@ impl Launcher {
             search: String::new(),
             selected: None,
             scroll_to_selected: false,
-            profiles: profile::list(&profile::root()),
+            profiles: profile::list(&root),
+            root,
             profile: None,
             new_profile: String::new(),
             confirm_delete: None,
             admin: false,
             elevated: win::is_elevated(),
             status: None,
+            last_start: None,
             first_frame: true,
             was_focused: true,
         }
@@ -323,8 +338,15 @@ impl Launcher {
             Ok(selection) => selection,
             Err(e) => return self.set_status(e, true),
         };
+        let what = format!("{:?} {:?} {}", selection.target, selection.profile, selection.admin);
+        if self.last_start.as_ref().is_some_and(|(last, at)| *last == what && at.elapsed() < SAME_START_GUARD) {
+            return;
+        }
         match launch::launch(&selection.request()) {
             Ok(started) => {
+                // Taken now, after a UAC prompt may have been answered: keys
+                // pressed while it was open don't ask a second time.
+                self.last_start = Some((what, Instant::now()));
                 // explorer.exe hands Store/system apps to the normal shell,
                 // so those never get this launcher's admin rights.
                 let via_shell = selection.target.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
@@ -363,7 +385,7 @@ impl Launcher {
     /// Reloads the profile list (profiles may change outside the window)
     /// and forgets a selected profile that no longer exists.
     fn refresh_profiles(&mut self) {
-        self.profiles = profile::list(&profile::root());
+        self.profiles = profile::list(&self.root);
         if self.profile.as_ref().is_some_and(|p| !self.profiles.contains(p)) {
             self.profile = None;
         }
@@ -372,7 +394,7 @@ impl Launcher {
     /// Creates the profile typed in the "New profile" field and selects it.
     fn create_profile(&mut self) {
         let name = self.new_profile.trim().to_string();
-        let dir = match profile::dir(&profile::root(), &name) {
+        let dir = match profile::dir(&self.root, &name) {
             Ok(dir) => dir,
             Err(e) => return self.set_status(e, true),
         };
@@ -392,7 +414,7 @@ impl Launcher {
 
     /// Deletes the selected profile (after the second click on "Delete").
     fn delete_profile(&mut self, name: &str) {
-        match profile::remove(&profile::root(), name) {
+        match profile::remove(&self.root, name) {
             Ok(()) => {
                 self.refresh_profiles();
                 self.set_status(format!("Deleted profile '{name}'. Your own files were not touched."), false);
@@ -404,7 +426,7 @@ impl Launcher {
 
     /// Opens the selected profile's folder in Explorer.
     fn open_profile_folder(&mut self, name: &str) {
-        let result = profile::dir(&profile::root(), name).and_then(|dir| {
+        let result = profile::dir(&self.root, name).and_then(|dir| {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Command::new(win::windows_program("explorer.exe")).arg(&dir).spawn().map(|_| ()).map_err(|e| e.to_string())
         });
@@ -450,6 +472,13 @@ fn spawn_icon_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
 impl eframe::App for Launcher {
     /// Draws one frame: header, app list on the left, details on the right.
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+impl Launcher {
+    /// One frame of the window (apart from `eframe`, so tests can drive it).
+    fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
         // Back in the window: profiles may have been added or removed meanwhile.
@@ -495,11 +524,19 @@ impl eframe::App for Launcher {
 impl Launcher {
     /// Keyboard: ↑/↓ select, Enter launches (or creates the typed profile), Esc clears.
     fn handle_keys(&mut self, ctx: &egui::Context, filtered: &[usize]) {
+        // An open drop-down list gets the keys itself.
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        // Enter on a button reached with Tab belongs to that button.
+        let enter_is_ours = ctx.memory(|m| m.focused().is_none_or(|f| f == Id::new("search") || f == Id::new("new-profile")));
         let (down, up, enter, esc) = ctx.input_mut(|i| {
+            // A held-down Enter repeats: only the first press counts.
+            let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::Enter),
+                enter_is_ours && i.consume_key(Modifiers::NONE, Key::Enter) && fresh,
                 i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
@@ -810,3 +847,6 @@ fn paint_backdrop(ui: &Ui, rect: Rect) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
