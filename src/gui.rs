@@ -647,8 +647,17 @@ impl Launcher {
         let scroll_to = std::mem::take(&mut self.scroll_to_selected);
         let mut clicked = None;
         let mut double_clicked = false;
+        // Set before `show_rows`: it works out the visible rows from this spacing.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let selected_row = self.selected.and_then(|s| filtered.iter().position(|&i| i == s));
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_HEIGHT, filtered.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+            // Worked out from the row number: a row far outside the view is
+            // not drawn, but the list still has to jump to it.
+            if let Some(row) = selected_row.filter(|_| scroll_to) {
+                let top = ui.max_rect().top() + (row as f32 - range.start as f32) * ROW_HEIGHT;
+                let rect = Rect::from_min_size(Pos2::new(ui.max_rect().left(), top), Vec2::new(ui.available_width(), ROW_HEIGHT));
+                ui.scroll_to_rect(rect, Some(Align::Center));
+            }
             for &idx in &filtered[range] {
                 let app = &self.apps[idx];
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
@@ -665,9 +674,6 @@ impl Launcher {
                 let max_w = rect.right() - text_x - 10.0;
                 paint_text(ui, Pos2::new(text_x, rect.top() + 7.0), &app.name, FontId::proportional(15.5), self.theme.text, max_w);
                 paint_text(ui, Pos2::new(text_x, rect.top() + 27.0), &app.detail, FontId::proportional(11.5), self.theme.text_dim, max_w);
-                if scroll_to && selected {
-                    ui.scroll_to_rect(rect, Some(Align::Center));
-                }
                 if resp.clicked() {
                     clicked = Some(idx);
                 }

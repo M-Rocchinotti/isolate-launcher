@@ -142,3 +142,54 @@ fn typing_selects_the_best_match() {
     h.frame(vec![]);
     assert_eq!(h.selected_name(), "Calculator");
 }
+
+#[test]
+fn the_list_fills_its_height_and_follows_the_arrow_keys() {
+    let mut h = Harness::new("list");
+    h.found((0..300).map(|i| app(&format!("App {i:03}"))).collect());
+    let rows = |texts: &[(Pos2, String)]| -> Vec<(f32, String)> {
+        texts.iter().filter(|(p, t)| p.x < 600.0 && t.starts_with("App ")).map(|(p, t)| (p.y, t.clone())).collect()
+    };
+    let shown = rows(&h.frame(vec![]));
+    assert!(shown.last().unwrap().0 > 660.0 - 90.0, "list ends at {:?}", shown.last());
+    for _ in 0..40 {
+        h.frame(vec![key(Key::ArrowDown, true)]);
+    }
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    let shown = rows(&h.frame(vec![]));
+    assert!(shown.iter().any(|(_, t)| t == "App 040"), "{shown:?}");
+}
+
+#[test]
+fn the_list_has_no_blank_end_and_jumps_back_to_an_off_screen_selection() {
+    let mut h = Harness::new("jump");
+    h.found((0..300).map(|i| app(&format!("App {i:03}"))).collect());
+    let rows = |texts: Vec<(Pos2, String)>| -> Vec<(f32, String)> {
+        texts.into_iter().filter(|(p, t)| p.x < 600.0 && t.starts_with("App ")).map(|(p, t)| (p.y, t)).collect()
+    };
+    // Scroll to the very end with the mouse wheel.
+    h.frame(vec![
+        egui::Event::PointerMoved(Pos2::new(300.0, 400.0)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -100_000.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        },
+    ]);
+    for _ in 0..60 {
+        h.frame(vec![]);
+    }
+    let shown = rows(h.frame(vec![]));
+    let (y, name) = shown.last().unwrap();
+    assert!(name == "App 299" && *y > 660.0 - 90.0, "list ends with {name} at {y}");
+    // The selection (App 000) is far above; arrow down must show it again.
+    h.frame(vec![key(Key::ArrowDown, false)]);
+    for _ in 0..60 {
+        h.frame(vec![]);
+    }
+    let shown = rows(h.frame(vec![]));
+    assert!(shown.iter().any(|(_, t)| t == "App 001"), "{shown:?}");
+}
