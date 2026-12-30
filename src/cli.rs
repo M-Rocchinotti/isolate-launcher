@@ -169,6 +169,10 @@ fn parse_run(args: &[OsString], local_appdata: &Path) -> Result<RunOptions, Stri
                 i += 1;
                 profiles_home = Some(absolute_home(text(args, i, "dir")?)?);
             }
+            "--" => {
+                i += 1; // end of the options: a profile name may start with "--"
+                break;
+            }
             other if other.starts_with("--") => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
             _ => break,
         }
@@ -424,5 +428,17 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         let own_name = me.file_name().unwrap().to_str().unwrap();
         assert!(find_program(own_name, OsStr::new("")).unwrap_err().contains("not found"));
+    }
+
+    #[test]
+    fn profile_names_like_options_survive_the_elevated_copy() {
+        let target = Target { exe: PathBuf::from(r"C:\a.exe"), args: String::new(), cwd: None };
+        for name in ["--admin", "--wait", "-x", "--"] {
+            let req = Request { target: &target, profile: Some(name), admin: false };
+            let line: Vec<OsString> = launch::split(&launch::command_line(&req, true)).into_iter().map(OsString::from).collect();
+            let parsed = parse_run(&line[1..], Path::new(r"C:\none")).unwrap();
+            assert_eq!((parsed.profile.as_deref(), parsed.admin, parsed.wait), (Some(name), false, false));
+            assert_eq!(parsed.target, target);
+        }
     }
 }

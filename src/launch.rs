@@ -142,7 +142,11 @@ pub fn command_line(req: &Request, with_admin: bool) -> String {
         parts.push("--home".into());
         parts.push(quote(&profile::root_from(&home).display().to_string()));
     }
-    parts.push(quote(req.profile.unwrap_or("none")));
+    let profile = req.profile.unwrap_or("none");
+    if profile.starts_with("--") {
+        parts.push("--".into()); // a profile name, not an option
+    }
+    parts.push(quote(profile));
     parts.push(quote(&t.exe.display().to_string()));
     parts.join(" ")
 }
