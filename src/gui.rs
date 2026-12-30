@@ -263,7 +263,8 @@ impl Launcher {
                     for app in &apps {
                         let _ = self.icon_requests.send(app.icon_source.clone());
                     }
-                    self.apps = apps;
+                    // Programs browsed to or dropped while the search ran stay on top.
+                    self.apps.extend(apps);
                 }
                 Msg::Apps(Err(e)) => {
                     self.loading = false;
@@ -283,10 +284,14 @@ impl Launcher {
     fn add_custom(&mut self, path: PathBuf) {
         match App::from_path(&path) {
             Ok(app) => {
-                let _ = self.icon_requests.send(app.icon_source.clone());
-                self.apps.insert(0, app);
+                let listed = self.apps.iter().position(|a| a.icon_source.eq_ignore_ascii_case(&app.icon_source));
+                let index = listed.unwrap_or_else(|| {
+                    let _ = self.icon_requests.send(app.icon_source.clone());
+                    self.apps.insert(0, app);
+                    0
+                });
                 self.search.clear();
-                self.selected = Some(0);
+                self.selected = Some(index);
                 self.scroll_to_selected = true;
                 self.status = None;
             }

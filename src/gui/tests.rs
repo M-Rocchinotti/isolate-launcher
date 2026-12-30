@@ -227,3 +227,27 @@ fn search_errors_are_visible_with_an_empty_list() {
     h.frame(vec![]);
     assert!(h.shows("cannot run PowerShell"));
 }
+
+#[test]
+fn a_program_added_while_searching_is_kept() {
+    let mut h = Harness::new("custom");
+    let exe = h.dir.join("Mine.exe");
+    std::fs::write(&exe, "").unwrap();
+    h.launcher.add_custom(exe);
+    h.found(vec![app("Other")]);
+    assert_eq!(h.selected_name(), "Mine");
+    assert_eq!(h.launcher.apps.len(), 2);
+}
+
+#[test]
+fn adding_the_same_program_again_does_not_duplicate_it() {
+    let mut h = Harness::new("again");
+    let exe = h.dir.join("Mine.exe");
+    std::fs::write(&exe, "").unwrap();
+    h.found(vec![app("Other")]);
+    for _ in 0..3 {
+        h.launcher.add_custom(exe.clone());
+    }
+    assert_eq!(h.launcher.apps.len(), 2);
+    assert_eq!(h.selected_name(), "Mine");
+}
