@@ -193,3 +193,29 @@ fn the_list_has_no_blank_end_and_jumps_back_to_an_off_screen_selection() {
     let shown = rows(h.frame(vec![]));
     assert!(shown.iter().any(|(_, t)| t == "App 001"), "{shown:?}");
 }
+
+#[test]
+fn every_icon_request_ends_with_a_repaint() {
+    let ctx = egui::Context::default();
+    let repaints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = repaints.clone();
+    ctx.set_request_repaint_callback(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (tx, rx) = channel();
+    let requests = spawn_icon_worker(tx, ctx.clone());
+    let icon = win::windows_program("explorer.exe").display().to_string();
+    requests.send(icon.clone()).unwrap();
+    rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    ctx.run_ui(Default::default(), |_| {});
+    ctx.run_ui(Default::default(), |_| {});
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    requests.send(icon).unwrap();
+    rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let started = Instant::now();
+    while repaints.load(std::sync::atomic::Ordering::SeqCst) == before {
+        assert!(started.elapsed() < Duration::from_secs(5), "the window was never told to repaint");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

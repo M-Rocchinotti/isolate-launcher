@@ -456,13 +456,13 @@ fn spawn_icon_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
     let (req_tx, req_rx) = channel::<String>();
     thread::spawn(move || {
         win::com_init();
-        for (n, source) in req_rx.into_iter().enumerate() {
-            if let Some((w, h, rgba)) = win::icon_rgba(&source, ICON_SIZE)
-                && tx.send(Msg::Icon(source, w, h, rgba)).is_err()
-            {
-                return; // window closed
-            }
-            if n % 16 == 0 {
+        for source in req_rx {
+            if let Some((w, h, rgba)) = win::icon_rgba(&source, ICON_SIZE) {
+                if tx.send(Msg::Icon(source, w, h, rgba)).is_err() {
+                    return; // window closed
+                }
+                // Every time (egui merges requests into one frame), or the
+                // last icons stay grey until the mouse moves.
                 ctx.request_repaint();
             }
         }
