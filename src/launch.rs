@@ -60,26 +60,54 @@ fn command(req: &Request) -> Result<Command, String> {
     if !t.args.trim().is_empty() {
         cmd.raw_arg(&t.args);
     }
-    match req.profile {
+    let home_vars = match req.profile {
         Some(name) => {
             let dir = profile::dir(&profile::root(), name)?;
             profile::prepare(&dir, &profile::real_home())?;
-            cmd.envs(profile::env_vars(&dir));
+            profile::env_vars(&dir)
         }
-        None if profile::running_in_profile() => {
-            cmd.envs(profile::env_vars(&profile::real_home()));
-        }
-        None => {}
+        None if profile::running_in_profile() => profile::env_vars(&profile::real_home()),
+        None => Vec::new(),
+    };
+    if let Some(folder) = start_folder(t, &home_vars) {
+        cmd.current_dir(folder);
     }
-    let cwd = t
-        .cwd
-        .clone()
-        .or_else(|| t.exe.parent().map(PathBuf::from))
-        .filter(|d| d.is_dir());
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
+    cmd.envs(home_vars);
     Ok(cmd)
+}
+
+/// Folder the program starts in: the shortcut's, else the program's own.
+/// Many shortcuts say `%HOMEDRIVE%%HOMEPATH%`, which means the home the
+/// program gets (`home_vars`), not the one of isolate.
+fn start_folder(target: &Target, home_vars: &[(&'static str, PathBuf)]) -> Option<PathBuf> {
+    let given = target.cwd.clone();
+    let expanded = given.as_ref().map(|folder| PathBuf::from(expand_variables(&folder.to_string_lossy(), home_vars)));
+    let own = target.exe.parent().map(PathBuf::from);
+    [given, expanded, own].into_iter().flatten().find(|folder| folder.is_dir())
+}
+
+/// Replaces `%NAME%` in `text` by its value in `home_vars`, else in isolate's
+/// own environment; unknown names stay as they are, like Windows does it.
+fn expand_variables(text: &str, home_vars: &[(&'static str, PathBuf)]) -> String {
+    let value_of = |name: &str| {
+        let home_var = home_vars.iter().find(|(key, _)| key.eq_ignore_ascii_case(name));
+        let value = home_var.map(|(_, value)| value.clone().into_os_string());
+        value.or_else(|| env::var_os(name).filter(|_| !name.is_empty() && !name.contains('=')))
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        let variable = after.split_once('%').and_then(|(name, tail)| Some((value_of(name)?, tail)));
+        if let Some((value, tail)) = variable {
+            out.push_str(&value.to_string_lossy());
+            rest = tail;
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out + rest
 }
 
 /// Readable message for a failed start, with a hint for the common cases.
@@ -205,5 +233,26 @@ mod tests {
             panic!("started a missing program");
         };
         assert!(msg.contains("moved or uninstalled"), "{msg}");
+    }
+
+    #[test]
+    fn start_folder_with_variables_means_the_home_of_the_program() {
+        let base = env::temp_dir().join(format!("isolate-cwd-{}", std::process::id()));
+        let docs = base.join("My Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let home_vars = [("HOMEDRIVE", base.clone()), ("HOMEPATH", PathBuf::from("\\My Docs"))];
+        let windows = win::windows_program("");
+        let target = |cwd: &str| Target {
+            exe: windows.join("explorer.exe"),
+            args: String::new(),
+            cwd: Some(PathBuf::from(cwd)),
+        };
+        assert_eq!(start_folder(&target("%HomeDrive%%HOMEPATH%"), &home_vars), Some(docs));
+        assert_eq!(start_folder(&target("%SystemRoot%\\System32"), &[]), Some(windows.join("System32")));
+        // Folder is gone: the program's own folder, not wherever isolate runs.
+        let own = start_folder(&target("C:\\nowhere\\gone"), &[]).unwrap();
+        assert_eq!(own.join("explorer.exe"), target("").exe);
+        assert_eq!(expand_variables("100% %no_such% %% %OS", &[]), "100% %no_such% %% %OS");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
