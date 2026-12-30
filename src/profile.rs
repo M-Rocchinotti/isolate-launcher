@@ -10,10 +10,13 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::windows::fs::{FileTypeExt, MetadataExt};
+use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ,
+};
 
 use crate::junction; // from junction.rs: creates directory junctions
 use crate::win; // from win.rs: asks Windows for the real home folder
@@ -275,40 +278,103 @@ fn remove_dangling_links(dir: &Path, real_home: &Path) {
 
 /// Deletes a profile. Links are removed as links: the real folders they
 /// point to (Documents, Desktop, …) are never touched.
+///
+/// The folder is renamed first. Windows refuses that while a program has
+/// anything open in it, so a profile in use stays complete instead of losing
+/// half its files, and no launch can use it while it is being deleted.
 pub fn remove(root: &Path, name: &str) -> Result<(), String> {
     let dir = dir(root, name)?;
-    let meta = fs::symlink_metadata(&dir).map_err(|_| format!("profile '{name}' does not exist"))?;
-    if meta.file_type().is_symlink() {
-        // A profile folder that is itself a link: remove only the link,
-        // never walk into (and delete from) the folder it points to.
-        return fs::remove_dir(&dir).map_err(|e| format!("cannot remove link {}: {e}", dir.display()));
+    // '.' is not allowed in profile names, so this is never listed or launched.
+    let doomed = root.join(format!(".deleting-{name}"));
+    let has_leftover = fs::symlink_metadata(&doomed).is_ok();
+    if has_leftover {
+        delete_folder(&doomed)?; // an earlier delete was interrupted
     }
-    if !meta.is_dir() {
-        return Err(format!("profile '{name}' does not exist"));
+    let is_folder = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() || m.file_type().is_symlink());
+    if !is_folder {
+        return if has_leftover { Ok(()) } else { Err(format!("profile '{name}' does not exist")) };
+    }
+    rename_when_free(&dir, &doomed).map_err(|e| {
+        format!("cannot delete {}: {e} (is a program still running in it?) Nothing was deleted.", dir.display())
+    })?;
+    delete_folder(&doomed)
+}
+
+/// Renames a folder; tries again for ~0.5 s because a virus scanner or the
+/// search index may have a file in it open for a moment.
+fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..10 {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
+}
+
+/// Deletes `dir` with everything in it; of links (also `dir` itself) only
+/// the link, never walking into the folder it points to.
+fn delete_folder(dir: &Path) -> Result<(), String> {
+    if is_link(dir) {
+        return remove_link(dir);
     }
     // Remove the links first, explicitly, so nothing can ever follow them.
-    remove_links(&dir)?;
-    fs::remove_dir_all(&dir).map_err(|e| {
-        format!("cannot delete {}: {e} (is a program still running in it?)", dir.display())
-    })
+    remove_links(dir)?;
+    fs::remove_dir_all(dir).map_err(|e| format!("cannot delete everything in {}: {e}", dir.display()))
 }
 
 /// Removes every link below `dir` as a link, at any depth, without entering
 /// it. Besides the links made by `prepare` this covers links added by hand,
 /// e.g. a profile's `Claude\claude-code-sessions` pointing at the normal one.
 fn remove_links(dir: &Path) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for path in entries.filter_map(Result::ok).map(|e| e.path()) {
+    // The folders being walked, outermost first (a list instead of recursion:
+    // very deep folders would overflow the stack).
+    let mut open_folders = vec![open_real_folder(dir)?];
+    while let Some((_pin, entries)) = open_folders.last_mut() {
+        let Some(entry) = entries.next() else {
+            open_folders.pop();
+            continue;
+        };
+        let Ok(path) = entry.map(|e| e.path()) else { continue };
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if meta.file_type().is_symlink() {
-            fs::remove_dir(&path)
-                .or_else(|_| fs::remove_file(&path))
-                .map_err(|e| format!("cannot remove link {}: {e}", path.display()))?;
+            remove_link(&path)?;
         } else if meta.is_dir() {
-            remove_links(&path)?;
+            open_folders.push(open_real_folder(&path)?);
         }
     }
     Ok(())
+}
+
+/// Opens folder `dir` for walking, refusing links. While the returned file is
+/// open, nobody can delete, rename or replace the folder (or one above it),
+/// so it can't be swapped for a link to a real folder in the meantime.
+fn open_real_folder(dir: &Path) -> Result<(fs::File, fs::ReadDir), String> {
+    let fail = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    let pin = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(dir)
+        .map_err(fail)?;
+    if pin.metadata().map_err(fail)?.file_type().is_symlink() {
+        return Err(format!("{} was replaced by a link while deleting; try again", dir.display()));
+    }
+    Ok((pin, fs::read_dir(dir).map_err(fail)?))
+}
+
+/// Removes the link `path` (to a folder or a file), also a read-only one.
+fn remove_link(path: &Path) -> Result<(), String> {
+    let remove = || fs::remove_dir(path).or_else(|_| fs::remove_file(path));
+    remove()
+        .or_else(|_| {
+            // Windows changes the attributes of the link, not of its target.
+            let mut permissions = fs::symlink_metadata(path)?.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+            remove()
+        })
+        .map_err(|e| format!("cannot remove link {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -637,6 +703,117 @@ mod tests {
         for name in &names {
             assert!(home.join(name).is_dir(), "{name:?}");
         }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn profile_in_use_stays_complete_and_can_be_deleted_later() {
+        let base = temp("in-use");
+        let (home, root) = fake_home(&base);
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        let logins: Vec<PathBuf> = (0..20).map(|i| profile.join("AppData").join("Roaming").join(format!("App{i:02}"))).collect();
+        for login in &logins {
+            fs::write(login, b"login").unwrap();
+        }
+        // Share modes: reading only, and everything including delete.
+        for share in [1, 7] {
+            let open = fs::OpenOptions::new().read(true).share_mode(share).open(&logins[10]).unwrap();
+            assert!(remove(&root, "p1").unwrap_err().contains("still running"));
+            drop(open);
+            assert!(logins.iter().all(|l| l.exists()), "logins lost");
+            assert!(is_link(&profile.join("Documents")), "links lost");
+        }
+        remove(&root, "p1").unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(remove(&root, "p1").unwrap_err().contains("does not exist"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn interrupted_delete_is_finished_by_the_next_one() {
+        let base = temp("leftover");
+        let (home, root) = fake_home(&base);
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        fs::rename(&profile, root.join(".deleting-p1")).unwrap();
+        assert!(list(&root).is_empty());
+        remove(&root, "p1").unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        // Same, with a new profile of that name; and a leftover that is a link.
+        prepare(&profile, &home).unwrap();
+        junction::create(&root.join(".deleting-p1"), &home).unwrap();
+        remove(&root, "p1").unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(home.join("Documents").join("keep.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn read_only_files_and_links_are_deleted() {
+        let base = temp("read-only");
+        let (home, root) = fake_home(&base);
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        let folder = profile.join("AppData").join("Roaming").join("App");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("file"), b"x").unwrap();
+        junction::create(&folder.join("link"), &home.join("Documents")).unwrap();
+        // Symbolic links need developer mode or admin rights: only tested if possible.
+        let keep = home.join("Documents").join("keep.txt");
+        let _ = std::os::windows::fs::symlink_file(&keep, folder.join("file-link"));
+        let _ = std::os::windows::fs::symlink_dir(home.join("Documents"), folder.join("dir-link"));
+        for path in [folder.join("link"), folder.join("file"), folder.clone(), keep.clone(), home.join("Documents")] {
+            let mut permissions = fs::symlink_metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+        remove(&root, "p1").unwrap();
+        assert!(!profile.exists());
+        assert_eq!(fs::read(&keep).unwrap(), b"precious");
+        assert!(fs::metadata(&keep).unwrap().permissions().readonly(), "the real file was changed");
+        assert!(fs::metadata(home.join("Documents")).unwrap().permissions().readonly(), "the real folder was changed");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn very_deep_folders_are_deleted() {
+        let base = temp("deep");
+        let (home, root) = fake_home(&base);
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        let mut path = std::path::absolute(profile.join("AppData")).unwrap();
+        for _ in 0..1000 {
+            path.push("d");
+            fs::create_dir(&path).unwrap();
+        }
+        // A small stack stands for a much deeper folder.
+        let small_stack = std::thread::Builder::new().stack_size(256 * 1024);
+        small_stack.spawn(move || remove(&root, "p1").unwrap()).unwrap().join().unwrap();
+        assert!(!profile.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn folders_cannot_be_swapped_for_links_while_their_links_are_removed() {
+        let base = temp("swap");
+        let (home, _) = fake_home(&base);
+        let folder = base.join("tree").join("App");
+        fs::create_dir_all(&folder).unwrap();
+        // While the delete walks a folder, neither it nor its parent can go away ...
+        let open = open_real_folder(&folder).unwrap();
+        assert!(fs::remove_dir(&folder).is_err());
+        assert!(fs::rename(&folder, base.join("tree").join("moved")).is_err());
+        assert!(fs::rename(base.join("tree"), base.join("moved")).is_err());
+        drop(open);
+        // ... and a link that was put there before is not entered.
+        fs::remove_dir(&folder).unwrap();
+        junction::create(&folder, &home).unwrap();
+        assert!(open_real_folder(&folder).is_err());
+        remove_links(&base.join("tree")).unwrap();
+        assert!(fs::symlink_metadata(&folder).is_err());
+        assert!(home.join("Documents").join("keep.txt").exists());
         fs::remove_dir_all(&base).unwrap();
     }
 }
