@@ -3,16 +3,16 @@
 //! and safe for every folder name (cmd expands `%NAME%` even inside quotes).
 //! Junctions need no administrator rights, unlike symbolic links.
 
-use std::ffi::c_void;
-use std::fs;
+use std::ffi::{c_void, OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::time::Duration;
 
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_NONE,
-    OPEN_EXISTING,
-};
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
 use windows::Win32::System::IO::DeviceIoControl;
 
 /// Control code that writes a reparse point (winioctl.h).
@@ -34,27 +34,38 @@ pub fn create(link: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Turns the existing empty folder `link` into a junction to `target`. Fails
+/// without changing anything when the folder has content.
+pub fn convert_empty_folder(link: &Path, target: &Path) -> Result<(), String> {
+    let buffer = mount_point_buffer(&local_absolute(target)?)?;
+    write_reparse_point(link, &buffer)
+}
+
 /// Absolute path of `target` as plain text (`C:\…`, no `\\?\` prefix).
 /// Junctions can only point to folders on local drives, not network shares.
-fn local_absolute(target: &Path) -> Result<String, String> {
+fn local_absolute(target: &Path) -> Result<OsString, String> {
     let absolute = std::path::absolute(target).map_err(|e| e.to_string())?;
-    let text = absolute.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    let bytes = text.as_bytes();
-    let is_drive_path = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
+    // As UTF-16, not as text: Windows allows names that are not valid Unicode.
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let mut path = wide.strip_prefix(verbatim.as_slice()).unwrap_or(&wide);
+    let is_letter = |c: u16| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic());
+    let is_drive_path = path.len() >= 3 && is_letter(path[0]) && path[1..3] == [u16::from(b':'), u16::from(b'\\')];
     if !is_drive_path {
         return Err("a junction can only point to a folder on a local drive".into());
     }
     // `C:\` keeps its backslash, `C:\dir\` loses the trailing one.
-    let trimmed = if text.len() > 3 { text.trim_end_matches('\\') } else { text };
-    Ok(trimmed.to_string())
+    while path.len() > 3 && path.last() == Some(&u16::from(b'\\')) {
+        path = &path[..path.len() - 1];
+    }
+    Ok(OsString::from_wide(path))
 }
 
 /// REPARSE_DATA_BUFFER for a junction to `target` (e.g. `C:\Users\me\Music`):
 /// header, then "\??\" + target and target again as the display name.
-fn mount_point_buffer(target: &str) -> Result<Vec<u8>, String> {
-    let substitute: Vec<u16> = format!(r"\??\{target}").encode_utf16().collect();
-    let print: Vec<u16> = target.encode_utf16().collect();
+fn mount_point_buffer(target: impl AsRef<OsStr>) -> Result<Vec<u8>, String> {
+    let print: Vec<u16> = target.as_ref().encode_wide().collect();
+    let substitute: Vec<u16> = r"\??\".encode_utf16().chain(print.iter().copied()).collect();
     let substitute_bytes = substitute.len() * 2;
     let print_bytes = print.len() * 2;
     // Four u16 offset/length fields + both names with their NUL terminators.
@@ -78,20 +89,11 @@ fn mount_point_buffer(target: &str) -> Result<Vec<u8>, String> {
 
 /// Writes the reparse data into the (empty) folder `link`.
 fn write_reparse_point(link: &Path, buffer: &[u8]) -> Result<(), String> {
+    let folder = open_exclusive(link).map_err(|e| e.to_string())?;
+    let mut returned = 0u32;
     unsafe {
-        let handle = CreateFileW(
-            &HSTRING::from(link.as_os_str()),
-            GENERIC_WRITE.0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-        .map_err(|e| e.message().to_string())?;
-        let mut returned = 0u32;
-        let result = DeviceIoControl(
-            handle,
+        DeviceIoControl(
+            HANDLE(folder.as_raw_handle()),
             FSCTL_SET_REPARSE_POINT,
             Some(buffer.as_ptr() as *const c_void),
             buffer.len() as u32,
@@ -99,10 +101,28 @@ fn write_reparse_point(link: &Path, buffer: &[u8]) -> Result<(), String> {
             0,
             Some(&mut returned),
             None,
-        );
-        let _ = CloseHandle(handle);
-        result.map_err(|e| e.message().to_string())
+        )
     }
+    .map_err(|e| e.message().to_string())
+}
+
+/// Opens the folder `link` itself (not what it may point to) for writing.
+/// Waits up to ~2 s while another launch or a virus scanner has it open.
+fn open_exclusive(link: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new(); // unlike CreateFileW: also handles paths over 260 characters
+    options
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    for _ in 0..100 {
+        match options.open(link) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    options.open(link)
 }
 
 #[cfg(test)]

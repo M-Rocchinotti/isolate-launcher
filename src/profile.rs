@@ -43,6 +43,11 @@ fn same_path(a: &Path, b: &Path) -> bool {
     normalize(a) == normalize(b)
 }
 
+/// True if `path` itself is a link (junction or symbolic link).
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 /// Where all profiles live: `%ISOLATE_HOME%` or `<real home>\.isolate\profiles`.
 pub fn root() -> PathBuf {
     match env::var_os("ISOLATE_HOME") {
@@ -153,22 +158,22 @@ pub fn prepare(dir: &Path, real_home: &Path) -> Result<(), String> {
 }
 
 /// Makes `link` a junction to `target` unless something is already there.
-/// Losing a race against another launch of the same profile is fine: that
-/// launch creates the folder first and makes it a link a moment later, so
-/// wait up to ~2 s for it to finish before calling it an error.
+/// An empty folder there is a link another launch is just making, or one that
+/// a crash left half-made: finish it, so the app never saves files into a
+/// "Documents" that is not the real one (and is lost with the profile).
 fn link_if_missing(link: &Path, target: &Path) -> Result<(), String> {
-    if fs::symlink_metadata(link).is_ok() {
-        return Ok(());
-    }
-    let Err(error) = junction::create(link, target) else { return Ok(()) };
-    for _ in 0..100 {
-        match fs::symlink_metadata(link) {
-            Ok(m) if m.file_type().is_symlink() => return Ok(()),
-            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(20)), // half-made by the other launch
-            Err(_) => return Err(error), // nothing there: the failure was our own
+    if fs::symlink_metadata(link).is_err() {
+        let Err(error) = junction::create(link, target) else { return Ok(()) };
+        if fs::symlink_metadata(link).is_err() {
+            return Err(error); // nothing there: the failure was our own, not a lost race
         }
     }
-    Err(error)
+    let is_empty_folder = !is_link(link) && fs::read_dir(link).is_ok_and(|mut entries| entries.next().is_none());
+    if is_empty_folder {
+        // Best effort: if it got content meanwhile, it is the profile's own folder.
+        let _ = junction::convert_empty_folder(link, target);
+    }
+    Ok(())
 }
 
 /// Refuses a profile whose own folder or AppData folders are links: those
@@ -179,7 +184,7 @@ fn refuse_redirected_profile(dir: &Path) -> Result<(), String> {
     let local = appdata.join("Local");
     let own_folders = [dir.to_path_buf(), appdata.clone(), local.clone(), appdata.join("Roaming"), local.join("Temp")];
     for folder in own_folders {
-        if fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_symlink()) {
+        if is_link(&folder) {
             return Err(format!("{} is a link to another folder; refusing to use this profile", folder.display()));
         }
     }
@@ -198,10 +203,11 @@ fn store_aliases(home: &Path) -> PathBuf {
 fn link_store_aliases(dir: &Path, real_home: &Path) -> Result<(), String> {
     let target = store_aliases(real_home);
     let link = store_aliases(dir);
-    if !target.is_dir() || fs::symlink_metadata(&link).is_ok() {
+    let parent = link.parent().unwrap_or(dir);
+    // A `Microsoft` folder that is a link belongs to someone else: add nothing there.
+    if !target.is_dir() || is_link(parent) {
         return Ok(());
     }
-    let parent = link.parent().unwrap_or(dir);
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     link_if_missing(&link, &target)
 }
@@ -510,6 +516,58 @@ mod tests {
         let linked: Vec<_> = folders_to_link(&profile, &home).into_iter().map(|(_, t)| t).collect();
         assert!(linked.contains(&home.join("Music")));
         assert!(!linked.iter().any(|t| t.ends_with(".isolate")));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Fake home with one document, and a profiles folder next to it.
+    fn fake_home(base: &Path) -> (PathBuf, PathBuf) {
+        let home = base.join("home");
+        fs::create_dir_all(home.join("Documents")).unwrap();
+        fs::write(home.join("Documents").join("keep.txt"), b"precious").unwrap();
+        (home, base.join("profiles"))
+    }
+
+    #[test]
+    fn link_left_half_made_by_a_crash_is_finished() {
+        let base = temp("half-made");
+        let (home, root) = fake_home(&base);
+        fs::create_dir_all(home.join("Music")).unwrap();
+        let profile = dir(&root, "p1").unwrap();
+        // Crash between creating the folder and making it a link.
+        fs::create_dir_all(profile.join("Documents")).unwrap();
+        // The profile's own folder with content must stay as it is.
+        fs::create_dir_all(profile.join("Music")).unwrap();
+        fs::write(profile.join("Music").join("own.txt"), b"own").unwrap();
+
+        prepare(&profile, &home).unwrap();
+        assert_eq!(fs::read(profile.join("Documents").join("keep.txt")).unwrap(), b"precious");
+        assert!(!is_link(&profile.join("Music")));
+        assert_eq!(fs::read(profile.join("Music").join("own.txt")).unwrap(), b"own");
+        remove(&root, "p1").unwrap();
+        assert!(home.join("Documents").join("keep.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn long_paths_and_odd_names_are_linked() {
+        use std::os::windows::ffi::OsStringExt;
+        let base = temp("long");
+        let (home, root) = fake_home(&base);
+        let root = root.join("r".repeat(100));
+        let not_unicode = std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let names = ["L".repeat(200).into(), " % & ^ '日本 é".into(), not_unicode];
+        for name in &names {
+            fs::create_dir_all(home.join(name)).unwrap();
+        }
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        for name in &names {
+            assert!(is_link(&profile.join(name)) && profile.join(name).is_dir(), "{name:?}");
+        }
+        remove(&root, "p1").unwrap();
+        for name in &names {
+            assert!(home.join(name).is_dir(), "{name:?}");
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 }
