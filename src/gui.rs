@@ -703,12 +703,22 @@ impl Launcher {
         }
     }
 
+    /// The last message (green, or red for errors).
+    fn status_line(&self, ui: &mut Ui) {
+        if let Some(status) = &self.status {
+            let color = if status.error { self.theme.danger } else { self.theme.success };
+            ui.add(egui::Label::new(RichText::new(&status.text).size(12.5).color(color)).wrap());
+        }
+    }
+
     /// Right card: selected app, profile, permissions, Launch and shortcut.
     fn details(&mut self, ui: &mut Ui) {
         let t = &self.theme;
-        let (text_dim, accent, danger, success) = (t.text_dim, t.accent, t.danger, t.success);
+        let (text_dim, accent, danger) = (t.text_dim, t.accent, t.danger);
         let Some(app) = self.selected.and_then(|i| self.apps.get(i)).cloned() else {
             ui.label(RichText::new("Choose a program on the left.").color(text_dim));
+            // E.g. why the program search failed and the list is empty.
+            self.status_line(ui);
             return;
         };
 
@@ -797,10 +807,7 @@ impl Launcher {
 
         // Launch button + status, pinned to the bottom of the card
         ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
-            if let Some(status) = &self.status {
-                let color = if status.error { danger } else { success };
-                ui.add(egui::Label::new(RichText::new(&status.text).size(12.5).color(color)).wrap());
-            }
+            self.status_line(ui);
             let button = egui::Button::new(RichText::new("Launch").font(semibold(17.0)).color(Color32::WHITE))
                 .fill(accent)
                 .stroke(Stroke::new(1.0, Color32::from_white_alpha(70)))

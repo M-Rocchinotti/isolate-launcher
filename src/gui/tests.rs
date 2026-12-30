@@ -219,3 +219,11 @@ fn every_icon_request_ends_with_a_repaint() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn search_errors_are_visible_with_an_empty_list() {
+    let mut h = Harness::new("error");
+    h.launcher.tx.send(Msg::Apps(Err("cannot run PowerShell: boom".into()))).unwrap();
+    h.frame(vec![]);
+    assert!(h.shows("cannot run PowerShell"));
+}
