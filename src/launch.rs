@@ -2,7 +2,7 @@
 
 use std::env;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use crate::profile; // from profile.rs: profile folders and their environment
@@ -174,6 +174,25 @@ pub fn quote(arg: &str) -> String {
     out
 }
 
+/// Quotes one argument for a batch file (.bat, .cmd). Those are run by cmd.exe,
+/// which would treat `&`, `|`, `^`, `%NAME%`, … as commands, not as text. Same
+/// rules as Rust's own `Command::arg` uses for batch files.
+pub fn quote_for_batch(arg: &str) -> String {
+    let is_plain = |c: char| c.is_alphanumeric() || "\\/:._-".contains(c);
+    if !arg.is_empty() && arg.chars().all(is_plain) {
+        return arg.to_string();
+    }
+    let trailing_backslashes = arg.len() - arg.trim_end_matches('\\').len();
+    // `%cd:~,%` is always empty; it keeps cmd from reading `%NAME%`.
+    let escaped = arg.replace('%', "%%cd:~,%").replace('"', "\"\"");
+    format!("\"{escaped}{}\"", "\\".repeat(trailing_backslashes))
+}
+
+/// True for programs that cmd.exe runs (.bat, .cmd).
+pub fn is_batch_file(program: &Path) -> bool {
+    program.extension().is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
 /// Test helper: splits the arguments of a command line exactly like Windows
 /// does for the started program.
 #[cfg(test)]
@@ -254,5 +273,22 @@ mod tests {
         assert_eq!(own.join("explorer.exe"), target("").exe);
         assert_eq!(expand_variables("100% %no_such% %% %OS", &[]), "100% %no_such% %% %OS");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn batch_file_gets_its_arguments_unchanged() {
+        let folder = env::temp_dir().join(format!("isolate-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let batch = folder.join("show args.cmd");
+        std::fs::write(&batch, "@echo off\r\necho %1\r\n").unwrap();
+        for arg in ["plain", "x^y", "p|more", "a&echo", "%OS%", "100%", "a=b,c;d", "(z) !x!", "C:\\a b\\", "q\"&echo injected"] {
+            let target = Target { exe: batch.clone(), args: quote_for_batch(arg), cwd: None };
+            let output = command(&Request { target: &target, profile: None, admin: false }).unwrap().output().unwrap();
+            let seen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let unquoted = seen.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&seen);
+            let unquoted = if arg.ends_with('\\') { &unquoted[..unquoted.len() - 1] } else { unquoted };
+            assert_eq!(unquoted.replace("\"\"", "\""), arg, "cmd saw {seen}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

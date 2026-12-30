@@ -175,10 +175,8 @@ fn parse_run(args: &[OsString], local_appdata: &Path) -> Result<RunOptions, Stri
     }
 
     let (exe, shortcut_args, name) = resolve_program(program, local_appdata)?;
-    let extra: Vec<String> = args[i + 2..]
-        .iter()
-        .map(|a| launch::quote(&a.to_string_lossy()))
-        .collect();
+    let quote = if launch::is_batch_file(&exe) { launch::quote_for_batch } else { launch::quote };
+    let extra: Vec<String> = args[i + 2..].iter().map(|a| quote(&a.to_string_lossy())).collect();
     let all_args = [shortcut_args, raw_args, extra.join(" ")]
         .into_iter()
         .filter(|s| !s.is_empty())
