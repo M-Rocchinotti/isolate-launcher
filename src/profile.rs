@@ -374,6 +374,8 @@ fn remove_link(path: &Path) -> Result<(), String> {
             fs::set_permissions(path, permissions)?;
             remove()
         })
+        // Already gone (deleted twice at the same time) is as good as removed.
+        .or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
         .map_err(|e| format!("cannot remove link {}: {e}", path.display()))
 }
 
@@ -727,6 +729,7 @@ mod tests {
         remove(&root, "p1").unwrap();
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         assert!(remove(&root, "p1").unwrap_err().contains("does not exist"));
+        assert!(remove_link(&profile).is_ok(), "a link that is already gone");
         fs::remove_dir_all(&base).unwrap();
     }
 
