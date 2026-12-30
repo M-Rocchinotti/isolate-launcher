@@ -57,16 +57,27 @@ pub fn create_on_desktop(app_name: &str, req: &Request) -> Result<PathBuf, Strin
         return Err("a shortcut needs a profile or 'Run as administrator'".into());
     }
     let isolate = env::current_exe().map_err(|e| format!("cannot find isolate.exe: {e}"))?;
-    let path = win::desktop_dir()?.join(format!("{}.lnk", file_name(app_name, req)));
     let args = launch::command_line(req, true);
     if args.encode_utf16().count() >= MAX_SHORTCUT_ARGS {
         // Windows would cut the arguments off and the shortcut would start
         // something else than shown (or nothing).
         return Err(format!("the program's arguments are too long for a shortcut (max {MAX_SHORTCUT_ARGS} characters)"));
     }
+    let path = free_path(&win::desktop_dir()?, &file_name(app_name, req), &isolate, &args);
     let description = format!("{app_name} started by isolate");
     write(&path, &isolate, &args, &req.target.exe, &description)?;
     Ok(path)
+}
+
+/// `<name>.lnk` in `folder`, or `<name> 2.lnk` and so on when that shortcut
+/// starts something else: two programs can have the same name.
+fn free_path(folder: &Path, name: &str, isolate: &Path, args: &str) -> PathBuf {
+    let is_same = |path: &Path| {
+        read(path).is_ok_and(|s| s.args == args && s.target.to_string_lossy().eq_ignore_ascii_case(&isolate.to_string_lossy()))
+    };
+    let paths = (1..100).map(|n| folder.join(if n == 1 { format!("{name}.lnk") } else { format!("{name} {n}.lnk") }));
+    let mut free = paths.filter(|path| !path.exists() || is_same(path));
+    free.next().unwrap_or_else(|| folder.join(format!("{name}.lnk")))
 }
 
 /// Shortcut file name without ".lnk": app name plus profile and/or "admin",
@@ -129,6 +140,9 @@ mod tests {
         let exe = PathBuf::from("C:\\Windows\\System32\\notepad.exe");
         write(&lnk, &exe, "run work \"C:\\My App\\app.exe\"", &exe, "test").unwrap();
         let read_back = read(&lnk).unwrap();
+        // The same start replaces its shortcut, another one gets a new name.
+        assert_eq!(free_path(&dir, "test", &exe, &read_back.args), lnk);
+        assert_eq!(free_path(&dir, "test", &exe, "run work other.exe"), dir.join("test 2.lnk"));
         assert!(read_back.target.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()));
         assert_eq!(read_back.args, "run work \"C:\\My App\\app.exe\"");
         std::fs::remove_dir_all(&dir).unwrap();

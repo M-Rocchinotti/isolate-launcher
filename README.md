@@ -82,9 +82,9 @@ Windows apps (incl. Electron/Chromium apps like Discord and Claude) find AppData
 - **App ignores the profile:** it stores its login in the registry or the Windows Credential Manager (shared by all profiles).
 - **"no profiles" next to an app:** Windows starts it itself (Store app without alias, system app); it only starts normally.
 - **Claude: "this computer won't start Claude's SSH sign-in helper":** fixed in 0.2.1; start Claude through isolate 0.2.1 or newer once, the missing link is added to existing profiles.
-- **Delete fails:** close the app running in that profile first.
+- **Delete fails:** close the app running in that profile first. Nothing is deleted until then.
 - **Build error "file used by another process":** antivirus scanning `target\`; set `CARGO_TARGET_DIR` to a short path, e.g. `%TEMP%\isolate-target`.
 - **`.gitconfig` and other files directly in your home folder** are not linked into profiles (only folders are).
 
 ## Version
-1.0.0 — see `CHANGELOG.md`
+1.0.1 — see `CHANGELOG.md`

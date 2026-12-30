@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.1 — 2026-12-30
+### Profiles
+- Deleting a profile in use deleted half of it: now nothing is deleted, with a message to close the program first.
+- An interrupted launch could leave an empty "Documents" folder in the profile, so new files went into the profile: now repaired.
+- Home folders moved to another drive with a junction are linked; very long and unusual folder names work.
+- A folder swapped for a link during a delete is never followed.
+
+### Starting programs
+- Holding or double-pressing Enter or Launch starts a program only once.
+- Arguments for `.bat` and `.cmd` files are quoted safely.
+- Programs given by name are searched only in Windows folders and `PATH`, never next to isolate.exe.
+- Shortcut folders with variables such as `%HOMEDRIVE%` are kept.
+- Two programs with the same name no longer overwrite each other's Desktop shortcut.
+
+### Window
+- Enter starts the best hit of the search; the list scrolls and ends correctly; all icons and errors appear.
+- Programs with the same name are all listed; an unfinished search is reported.
+- Deleting a profile names it, needs a real second click and does not freeze the window.
+
 ## 1.0.0 — 2026-12-09
 ### Security
 - DLLs only from System32 (dependent-load flag, delay-load, SetDefaultDllDirectories); planted DLLs next to isolate.exe are ignored.
