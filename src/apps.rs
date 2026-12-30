@@ -200,7 +200,20 @@ fn parse(text: &str) -> Vec<App> {
         });
     }
     apps.sort_by_key(|a| a.name.to_lowercase());
+    tell_apart(&mut apps);
     apps
+}
+
+/// Same name and same detail line (one program, different arguments): adds
+/// the arguments, so the rows can be told apart. `apps` is sorted by name.
+fn tell_apart(apps: &mut [App]) {
+    let same = |a: &App, b: &App| a.name.eq_ignore_ascii_case(&b.name) && a.detail.eq_ignore_ascii_case(&b.detail);
+    let alike: Vec<bool> = apps.iter().map(|a| apps.iter().filter(|b| same(a, b)).count() > 1).collect();
+    for (app, alike) in apps.iter_mut().zip(alike) {
+        if let Some(t) = app.target.as_ref().filter(|t| alike && !t.args.is_empty()) {
+            app.detail = format!("{} {}", app.detail, t.args);
+        }
+    }
 }
 
 /// PowerShell -EncodedCommand wants base64 of UTF-16LE.
@@ -356,5 +369,14 @@ mod tests {
 
         assert_eq!(error_text(b"#< CLIXML\r\n<Objs Version=\"1.1\">...</Objs>"), "");
         assert!(error_text(&[b'x'; 5000]).len() < 310);
+    }
+
+    #[test]
+    fn rows_that_would_look_alike_show_their_arguments() {
+        let text = "lnk\tDesk\tC:\\d.exe\t\t\t\tC:\\a.lnk\n\
+                    lnk\tDesk\tC:\\d.exe\t--tray\t\t\tC:\\b.lnk\n\
+                    lnk\tSolo\tC:\\s.exe\t-x\t\t\tC:\\c.lnk\n";
+        let details: Vec<_> = parse(text).into_iter().map(|a| a.detail).collect();
+        assert_eq!(details, ["C:\\d.exe", "C:\\d.exe --tray", "C:\\s.exe"]);
     }
 }

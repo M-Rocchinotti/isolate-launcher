@@ -10,7 +10,8 @@ struct Harness {
     launcher: Launcher,
     ctx: egui::Context,
     dir: PathBuf,
-    icons: Receiver<String>,
+    /// Keeps the channel for icon requests open.
+    _icons: Receiver<String>,
 }
 
 impl Drop for Harness {
@@ -32,7 +33,7 @@ impl Harness {
         let (tx, rx) = channel();
         let (icon_tx, icons) = channel();
         let launcher = Launcher::with_parts(theme, tx, rx, icon_tx, root);
-        let mut h = Harness { launcher, ctx, dir, icons };
+        let mut h = Harness { launcher, ctx, dir, _icons: icons };
         h.frame(vec![]);
         h
     }
@@ -208,8 +209,8 @@ fn every_icon_request_ends_with_a_repaint() {
     requests.send(icon.clone()).unwrap();
     rx.recv_timeout(Duration::from_secs(20)).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    ctx.run_ui(Default::default(), |_| {});
-    ctx.run_ui(Default::default(), |_| {});
+    let _ = ctx.run_ui(Default::default(), |_| {});
+    let _ = ctx.run_ui(Default::default(), |_| {});
     let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
     requests.send(icon).unwrap();
     rx.recv_timeout(Duration::from_secs(20)).unwrap();
