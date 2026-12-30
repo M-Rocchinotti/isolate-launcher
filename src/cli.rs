@@ -1,14 +1,15 @@
 //! Command-line interface (also used by the elevated launcher copy and by
 //! Desktop shortcuts).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 
 use crate::launch::{self, Request, Started, Target}; // from launch.rs: starts programs
 use crate::profile; // from profile.rs: profile folders
 use crate::shortcut; // from shortcut.rs: Desktop shortcuts
-use crate::win; // from win.rs: message box for errors without a console
+use crate::win; // from win.rs: message box for errors without a console, Windows folder
 
 pub const USAGE: &str = "\
 isolate — start programs with their own AppData, cache and login
@@ -152,7 +153,7 @@ fn parse_run(args: &[OsString], local_appdata: &Path) -> Result<RunOptions, Stri
             "--wait" => wait = true,
             "--cwd" => {
                 i += 1;
-                cwd = Some(PathBuf::from(text(args, i, "dir")?));
+                cwd = Some(full_path(text(args, i, "dir")?)?);
             }
             "--args" => {
                 i += 1;
@@ -250,7 +251,8 @@ fn resolve_program(program: &str, local_appdata: &Path) -> Result<(PathBuf, Stri
         "discord-ptb" => "DiscordPTB",
         "discord-canary" => "DiscordCanary",
         _ => {
-            let exe = PathBuf::from(program);
+            let is_bare_name = Path::new(program).file_name() == Some(program.as_ref());
+            let exe = if is_bare_name { find_program(program, &std::env::var_os("PATH").unwrap_or_default())? } else { full_path(program)? };
             let name = exe.file_stem().map_or_else(|| program.to_string(), |s| s.to_string_lossy().into_owned());
             return Ok((exe, String::new(), name));
         }
@@ -261,6 +263,33 @@ fn resolve_program(program: &str, local_appdata: &Path) -> Result<(PathBuf, Stri
     }
     // Squirrel's Update.exe starts the newest installed version.
     Ok((updater, format!("--processStart {folder}.exe"), folder.to_string()))
+}
+
+/// `path` as a full path: the elevated copy and shortcuts start in other
+/// folders, where a relative one would mean something else.
+fn full_path(path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    let starts_with_variable = path.to_string_lossy().starts_with('%'); // from a shortcut, expanded at the start
+    if path.is_absolute() || starts_with_variable {
+        return Ok(path);
+    }
+    std::path::absolute(&path).map_err(|e| format!("cannot use the path {}: {e}", path.display()))
+}
+
+/// Finds a program given by name only (e.g. `notepad`) in the Windows folders
+/// and %PATH%. Windows itself would look in isolate's own folder first (e.g.
+/// Downloads), where a fake could be planted.
+fn find_program(name: &str, path_variable: &OsStr) -> Result<PathBuf, String> {
+    let extension = Path::new(name).extension().unwrap_or_default().to_ascii_lowercase();
+    let is_complete = ["exe", "com", "bat", "cmd"].iter().any(|e| extension == *e);
+    let file = if is_complete { name.to_string() } else { format!("{name}.exe") };
+    [win::windows_program("System32"), win::windows_program("")]
+        .into_iter()
+        .chain(std::env::split_paths(path_variable).filter(|folder| folder.is_absolute()))
+        .map(|folder| folder.join(&file))
+        // Not `is_file`: Store apps' execution aliases can't be opened like files.
+        .find(|path| std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()))
+        .ok_or_else(|| format!("program '{name}' not found; give its full path"))
 }
 
 /// The real `AppData\Local` (not a profile's, if isolate runs inside one).
@@ -365,5 +394,29 @@ mod tests {
         assert_eq!(exit_code(ExitStatus::from_raw(3)), ExitCode::from(3));
         assert_eq!(exit_code(ExitStatus::from_raw(0xC000_0005)), ExitCode::from(1));
         assert_eq!(exit_code(ExitStatus::from_raw(256)), ExitCode::from(1));
+    }
+
+    #[test]
+    fn relative_paths_become_full_paths() {
+        let parsed = parse_run(&words(&["--cwd", "sub", "none", r".\app.exe"]), Path::new("C:\\none")).unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(parsed.target.exe, here.join("app.exe"));
+        assert_eq!(parsed.target.cwd, Some(here.join("sub")));
+        // Shortcut folders with variables arrive unchanged in the elevated copy.
+        let parsed = parse_run(&words(&["--cwd", "%HOMEDRIVE%%HOMEPATH%", "none", r"C:\a.exe"]), Path::new("C:\\none")).unwrap();
+        assert_eq!(parsed.target.cwd, Some(PathBuf::from("%HOMEDRIVE%%HOMEPATH%")));
+    }
+
+    #[test]
+    fn program_names_are_never_looked_up_next_to_isolate() {
+        let none = Path::new("C:\\none");
+        let (exe, _, name) = resolve_program("whoami", none).unwrap();
+        assert_eq!(exe, win::windows_program("System32").join("whoami.exe"));
+        assert_eq!(name, "whoami");
+        assert_eq!(find_program("CMD.exe", OsStr::new("")).unwrap(), win::windows_program("System32").join("CMD.exe"));
+        // The test program itself lies in the "own folder" of the process.
+        let me = std::env::current_exe().unwrap();
+        let own_name = me.file_name().unwrap().to_str().unwrap();
+        assert!(find_program(own_name, OsStr::new("")).unwrap_err().contains("not found"));
     }
 }
