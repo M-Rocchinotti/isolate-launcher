@@ -260,3 +260,107 @@ fn a_cancelled_file_dialog_frees_the_browse_button() {
     h.frame(vec![]);
     assert!(!h.launcher.browsing);
 }
+
+#[test]
+fn a_profile_removed_outside_is_announced() {
+    let mut h = Harness::new("gone");
+    h.found(vec![app("A")]);
+    h.launcher.new_profile = "work".into();
+    h.launcher.create_profile();
+    std::fs::remove_dir(h.launcher.root.join("work")).unwrap();
+    h.launcher.refresh_profiles();
+    assert_eq!(h.launcher.profile, None);
+    assert!(h.shows("'work' no longer exists"));
+}
+
+#[test]
+fn creating_an_existing_profile_in_other_case_selects_it() {
+    let mut h = Harness::new("case");
+    std::fs::create_dir(h.launcher.root.join("work")).unwrap();
+    h.launcher.new_profile = "Work".into();
+    h.launcher.create_profile();
+    assert_eq!(h.launcher.profile.as_deref(), Some("work"));
+}
+
+#[test]
+fn the_click_that_brings_the_window_back_does_not_start_in_another_profile() {
+    let mut h = Harness::new("lost");
+    let a = h.logging_app("one");
+    h.found(vec![a]);
+    h.launcher.new_profile = "work".into();
+    h.launcher.create_profile();
+    std::fs::remove_dir(h.launcher.root.join("work")).unwrap();
+    // The window was in the background; it comes back together with Enter.
+    h.launcher.was_focused = false;
+    h.frame(vec![key(Key::Enter, false)]);
+    assert_eq!(h.starts("one"), 0);
+    assert!(h.shows("'work' no longer exists"));
+}
+
+/// Clicks on the painted text `label`; `times` in quick succession.
+fn click(h: &mut Harness, label: &str, times: usize) {
+    let texts = h.frame(vec![]);
+    let at = texts.iter().find(|(_, t)| t == label).unwrap_or_else(|| panic!("no '{label}' in {texts:?}")).0 + Vec2::new(4.0, 6.0);
+    for _ in 0..times {
+        for pressed in [true, false] {
+            h.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+    }
+    h.frame(vec![]);
+}
+
+fn with_profiles(name: &str) -> Harness {
+    let mut h = Harness::new(name);
+    h.found(vec![app("A")]);
+    for p in ["home", "work"] {
+        h.launcher.new_profile = p.into();
+        h.launcher.create_profile();
+    }
+    h.frame(vec![]);
+    h
+}
+
+#[test]
+fn a_double_click_does_not_delete_a_profile() {
+    let mut h = with_profiles("double");
+    click(&mut h, "Delete profile", 2);
+    assert!(h.launcher.root.join("work").is_dir(), "deleted without a real confirmation");
+    assert!(h.shows("delete profile 'work'"));
+}
+
+#[test]
+fn choosing_another_profile_withdraws_the_delete_confirmation() {
+    let mut h = with_profiles("disarm");
+    click(&mut h, "Delete profile", 1);
+    for p in ["home", "work"] {
+        h.launcher.profile = Some(p.into());
+        h.frame(vec![]);
+    }
+    assert!(h.shows("Delete profile"), "still armed after switching away and back");
+    assert!(!h.shows("Click again"));
+}
+
+#[test]
+fn a_long_profile_name_stays_inside_the_card() {
+    let mut h = with_profiles("long");
+    h.launcher.new_profile = "W".repeat(64);
+    h.launcher.create_profile();
+    let right = 1000.0 - 20.0;
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 660.0))),
+        ..Default::default()
+    };
+    let launcher = &mut h.launcher;
+    let out = h.ctx.run_ui(input, |ui| launcher.frame(ui));
+    for clipped in &out.shapes {
+        if let egui::Shape::Text(t) = &clipped.shape
+            && t.galley.text().starts_with("WWW")
+        {
+            let end = t.visual_bounding_rect().right();
+            assert!(end <= right, "{} ends at {end}", t.galley.text());
+        }
+    }
+}

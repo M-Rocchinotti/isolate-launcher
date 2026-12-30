@@ -182,6 +182,8 @@ struct Launcher {
     new_profile: String,
     /// Profile whose "Delete" was clicked once; a second click deletes it.
     confirm_delete: Option<String>,
+    /// The selected profile disappeared in this frame.
+    profile_just_lost: bool,
     admin: bool,
     elevated: bool,
     status: Option<Status>,
@@ -248,6 +250,7 @@ impl Launcher {
             profile: None,
             new_profile: String::new(),
             confirm_delete: None,
+            profile_just_lost: false,
             admin: false,
             elevated: win::is_elevated(),
             status: None,
@@ -351,6 +354,12 @@ impl Launcher {
 
     /// Starts the selected app and reports the result.
     fn launch_selected(&mut self) {
+        // The click or Enter that brought the window back must not start the
+        // program with the normal login instead of the profile that is gone.
+        if self.profile_just_lost {
+            return;
+        }
+        self.disarm_delete();
         let selection = match self.selection() {
             Ok(selection) => selection,
             Err(e) => return self.set_status(e, true),
@@ -403,8 +412,16 @@ impl Launcher {
     /// and forgets a selected profile that no longer exists.
     fn refresh_profiles(&mut self) {
         self.profiles = profile::list(&self.root);
-        if self.profile.as_ref().is_some_and(|p| !self.profiles.contains(p)) {
-            self.profile = None;
+        if let Some(gone) = self.profile.take_if(|p| !self.profiles.contains(p)) {
+            self.profile_just_lost = true;
+            self.set_status(format!("Profile '{gone}' no longer exists — switched to Normal."), true);
+        }
+    }
+
+    /// Takes back a delete that was not confirmed, with its question.
+    fn disarm_delete(&mut self) {
+        if self.confirm_delete.take().is_some() {
+            self.status = None;
         }
     }
 
@@ -420,6 +437,9 @@ impl Launcher {
             return self.set_status(format!("cannot create {}: {e}", dir.display()), true);
         }
         self.refresh_profiles();
+        // Windows ignores case: "Work" may be the existing folder "work".
+        let listed = self.profiles.iter().find(|p| p.eq_ignore_ascii_case(&name));
+        let name = listed.cloned().unwrap_or(name);
         self.profile = Some(name.clone());
         self.new_profile.clear();
         if existed {
@@ -498,8 +518,10 @@ impl Launcher {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
         // Back in the window: profiles may have been added or removed meanwhile.
+        self.profile_just_lost = false;
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
+            self.disarm_delete();
             self.refresh_profiles();
         }
         self.was_focused = focused;
@@ -577,7 +599,7 @@ impl Launcher {
         }
         if esc {
             self.search.clear();
-            self.confirm_delete = None;
+            self.disarm_delete();
         }
         if enter {
             if ctx.memory(|m| m.has_focus(Id::new("new-profile"))) {
@@ -698,7 +720,7 @@ impl Launcher {
         });
         if let Some(idx) = clicked {
             self.selected = Some(idx);
-            self.confirm_delete = None;
+            self.disarm_delete();
         }
         if double_clicked {
             self.launch_selected();
@@ -748,6 +770,12 @@ impl Launcher {
         });
         ui.add_space(10.0);
 
+        // The confirmation belongs to one profile: choosing another one
+        // withdraws it, so switching back never deletes with one click.
+        if self.confirm_delete.is_some() && self.confirm_delete != self.profile {
+            self.disarm_delete();
+        }
+
         // Profile
         section_title(ui, "PROFILE", text_dim);
         let can_isolate = app.can_isolate();
@@ -759,6 +787,7 @@ impl Launcher {
             egui::ComboBox::from_id_salt("profile")
                 .selected_text(label)
                 .width(ui.available_width())
+                .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.profile, None, "Normal — your usual login");
                     for p in &self.profiles {
@@ -780,16 +809,17 @@ impl Launcher {
                     if ui.button("Open folder").clicked() {
                         self.open_profile_folder(&p);
                     }
-                    // The confirmation belongs to this profile only: switching
-                    // profiles in between never deletes the other one.
                     let armed = self.confirm_delete.as_deref() == Some(p.as_str());
                     let delete_text = if armed { "Click again to delete" } else { "Delete profile" };
                     let delete = egui::Button::new(RichText::new(delete_text).color(danger));
-                    if ui.add(delete).on_hover_text("Removes this profile's logins and cache. Your own files stay.").clicked() {
-                        if armed {
-                            self.delete_profile(&p);
-                        } else {
+                    let delete = ui.add(delete).on_hover_text("Removes this profile's logins and cache. Your own files stay.");
+                    if delete.clicked() {
+                        // A double-click is one decision, not the confirmation.
+                        if !armed {
                             self.confirm_delete = Some(p.clone());
+                            self.set_status(format!("Click again to delete profile '{p}' with its logins and cache."), true);
+                        } else if !delete.double_clicked() && !delete.triple_clicked() {
+                            self.delete_profile(&p);
                         }
                     }
                 });
