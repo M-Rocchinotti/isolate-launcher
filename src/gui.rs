@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -153,6 +153,8 @@ enum Msg {
     Icon(String, usize, usize, Vec<u8>),
     /// The file dialog closed (`None`: cancelled).
     Picked(Option<PathBuf>),
+    /// Deleting the profile finished (or failed).
+    Deleted(String, Result<(), String>),
 }
 
 /// Message under the Launch button (green, or red for errors).
@@ -182,6 +184,8 @@ struct Launcher {
     new_profile: String,
     /// Profile whose "Delete" was clicked once; a second click deletes it.
     confirm_delete: Option<String>,
+    /// Profile being deleted in the background, and the thread doing it.
+    deleting: Option<(String, Option<JoinHandle<()>>)>,
     /// The selected profile disappeared in this frame.
     profile_just_lost: bool,
     admin: bool,
@@ -251,6 +255,7 @@ impl Launcher {
             new_profile: String::new(),
             confirm_delete: None,
             profile_just_lost: false,
+            deleting: None,
             admin: false,
             elevated: win::is_elevated(),
             status: None,
@@ -282,6 +287,7 @@ impl Launcher {
                     let tex = ctx.load_texture(&source, image, TextureOptions::LINEAR);
                     self.icons.insert(source, tex);
                 }
+                Msg::Deleted(name, result) => self.deleted(&name, result),
                 Msg::Picked(path) => {
                     self.browsing = false;
                     if let Some(path) = path {
@@ -364,6 +370,9 @@ impl Launcher {
             Ok(selection) => selection,
             Err(e) => return self.set_status(e, true),
         };
+        if let Some(p) = selection.profile.as_deref().filter(|p| self.is_being_deleted(p)) {
+            return self.set_status(format!("Profile '{p}' is still being deleted."), true);
+        }
         let what = format!("{:?} {:?} {}", selection.target, selection.profile, selection.admin);
         if self.last_start.as_ref().is_some_and(|(last, at)| *last == what && at.elapsed() < SAME_START_GUARD) {
             return;
@@ -428,6 +437,9 @@ impl Launcher {
     /// Creates the profile typed in the "New profile" field and selects it.
     fn create_profile(&mut self) {
         let name = self.new_profile.trim().to_string();
+        if self.is_being_deleted(&name) {
+            return self.set_status(format!("Profile '{name}' is still being deleted."), true);
+        }
         let dir = match profile::dir(&self.root, &name) {
             Ok(dir) => dir,
             Err(e) => return self.set_status(e, true),
@@ -450,15 +462,39 @@ impl Launcher {
     }
 
     /// Deletes the selected profile (after the second click on "Delete").
-    fn delete_profile(&mut self, name: &str) {
-        match profile::remove(&self.root, name) {
-            Ok(()) => {
-                self.refresh_profiles();
-                self.set_status(format!("Deleted profile '{name}'. Your own files were not touched."), false);
-            }
+    /// On its own thread: a profile with an app's cache takes many seconds.
+    fn delete_profile(&mut self, name: &str, ctx: &egui::Context) {
+        self.confirm_delete = None;
+        if self.deleting.is_some() {
+            return;
+        }
+        self.set_status(format!("Deleting profile '{name}'…"), false);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (root, profile_name) = (self.root.clone(), name.to_string());
+        let worker = thread::spawn(move || {
+            let result = profile::remove(&root, &profile_name);
+            let _ = tx.send(Msg::Deleted(profile_name, result));
+            ctx.request_repaint();
+        });
+        self.deleting = Some((name.to_string(), Some(worker)));
+    }
+
+    /// Reports how deleting profile `name` went.
+    fn deleted(&mut self, name: &str, result: Result<(), String>) {
+        self.deleting = None;
+        if result.is_ok() && self.profile.as_deref() == Some(name) {
+            self.profile = None;
+        }
+        self.refresh_profiles();
+        match result {
+            Ok(()) => self.set_status(format!("Deleted profile '{name}'. Your own files were not touched."), false),
             Err(e) => self.set_status(e, true),
         }
-        self.confirm_delete = None;
+    }
+
+    /// True while `name` (in any case, as Windows sees folders) is being deleted.
+    fn is_being_deleted(&self, name: &str) -> bool {
+        self.deleting.as_ref().is_some_and(|(d, _)| d.eq_ignore_ascii_case(name))
     }
 
     /// Opens the selected profile's folder in Explorer.
@@ -481,6 +517,15 @@ impl Launcher {
             let _ = tx.send(Msg::Picked(win::pick_program()));
             ctx.request_repaint();
         });
+    }
+}
+
+impl Drop for Launcher {
+    /// Closing the window lets a running delete finish, not stop halfway.
+    fn drop(&mut self) {
+        if let Some(worker) = self.deleting.take().and_then(|(_, worker)| worker) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -805,7 +850,7 @@ impl Launcher {
                 }
             });
             if let Some(p) = self.profile.clone() {
-                ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.deleting.is_none(), |ui| ui.horizontal(|ui| {
                     if ui.button("Open folder").clicked() {
                         self.open_profile_folder(&p);
                     }
@@ -819,10 +864,10 @@ impl Launcher {
                             self.confirm_delete = Some(p.clone());
                             self.set_status(format!("Click again to delete profile '{p}' with its logins and cache."), true);
                         } else if !delete.double_clicked() && !delete.triple_clicked() {
-                            self.delete_profile(&p);
+                            self.delete_profile(&p, ui.ctx());
                         }
                     }
-                });
+                }));
             }
         });
         if !can_isolate {

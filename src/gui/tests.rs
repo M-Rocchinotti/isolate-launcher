@@ -364,3 +364,43 @@ fn a_long_profile_name_stays_inside_the_card() {
         }
     }
 }
+
+#[test]
+fn a_profile_is_deleted_in_the_background() {
+    let mut h = with_profiles("background");
+    let cache = h.launcher.root.join("work").join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    for i in 0..500 {
+        std::fs::write(cache.join(i.to_string()), "x").unwrap();
+    }
+    click(&mut h, "Delete profile", 1);
+    std::thread::sleep(Duration::from_millis(400)); // a second, separate click
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    click(&mut h, "Click again to delete", 1);
+    let started = Instant::now();
+    while h.launcher.deleting.is_some() {
+        assert!(started.elapsed() < Duration::from_secs(30), "never finished");
+        std::thread::sleep(Duration::from_millis(20));
+        h.frame(vec![]);
+    }
+    assert!(!h.launcher.root.join("work").exists());
+    assert_eq!(h.launcher.profile, None);
+    assert!(h.shows("Deleted profile 'work'"));
+}
+
+#[test]
+fn a_profile_being_deleted_cannot_be_started_or_created() {
+    let mut h = Harness::new("busy");
+    h.found(vec![app("A")]);
+    // Not a valid profile name, so even a broken guard touches no folder.
+    h.launcher.profile = Some("no.such".into());
+    h.launcher.deleting = Some(("no.such".into(), None));
+    h.launcher.launch_selected();
+    assert!(h.shows("still being deleted"));
+    h.launcher.status = None;
+    h.launcher.new_profile = "NO.SUCH".into();
+    h.launcher.create_profile();
+    assert!(h.shows("still being deleted"));
+}
