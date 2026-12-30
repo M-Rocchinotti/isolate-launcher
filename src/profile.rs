@@ -9,7 +9,11 @@
 
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 
 use crate::junction; // from junction.rs: creates directory junctions
 use crate::win; // from win.rs: asks Windows for the real home folder
@@ -39,8 +43,17 @@ pub fn running_in_profile() -> bool {
 
 /// Compares two paths the Windows way (case-insensitive, `\` = `/`).
 fn same_path(a: &Path, b: &Path) -> bool {
-    let normalize = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    normalize(a) == normalize(b)
+    comparable(a) == comparable(b)
+}
+
+/// True if `path` is `folder` or somewhere below it, compared the Windows way.
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    Path::new(&comparable(path)).starts_with(comparable(folder))
+}
+
+/// Path text in one spelling: lower case, only `\`, none at the end.
+fn comparable(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
 /// True if `path` itself is a link (junction or symbolic link).
@@ -213,8 +226,10 @@ fn link_store_aliases(dir: &Path, real_home: &Path) -> Result<(), String> {
 }
 
 /// Real home sub-folders that get a link inside the profile: everything
-/// except AppData (that is what we isolate), existing links (Windows' legacy
-/// "My Documents"-style junctions) and the folder holding the profiles.
+/// except AppData (that is what we isolate), Windows' legacy "My Documents"-
+/// style junctions and the folder holding the profiles. Links the user made
+/// (e.g. Documents moved to D:) count as folders: without them the app would
+/// save into a new Documents inside the profile, which is lost with it.
 fn folders_to_link(dir: &Path, real_home: &Path) -> Vec<(PathBuf, PathBuf)> {
     let Ok(entries) = fs::read_dir(real_home) else {
         return Vec::new();
@@ -224,13 +239,19 @@ fn folders_to_link(dir: &Path, real_home: &Path) -> Vec<(PathBuf, PathBuf)> {
         .filter_map(Result::ok)
         .filter(|e| {
             let Ok(meta) = fs::symlink_metadata(e.path()) else { return false };
-            meta.is_dir()
-                && !meta.file_type().is_symlink()
+            (meta.is_dir() || meta.file_type().is_symlink_dir())
+                && !is_legacy_junction(&meta)
                 && !e.file_name().eq_ignore_ascii_case("AppData")
-                && !profiles.starts_with(e.path())
+                && !is_inside(profiles, &e.path())
         })
         .map(|e| (dir.join(e.file_name()), e.path()))
         .collect()
+}
+
+/// True for the hidden system junctions Windows keeps for old programs.
+fn is_legacy_junction(meta: &fs::Metadata) -> bool {
+    let hidden_system = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+    meta.file_type().is_symlink() && meta.file_attributes() & hidden_system == hidden_system
 }
 
 /// Removes links at the top of the profile whose real folder in `real_home`
@@ -239,9 +260,14 @@ fn folders_to_link(dir: &Path, real_home: &Path) -> Vec<(PathBuf, PathBuf)> {
 fn remove_dangling_links(dir: &Path, real_home: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for path in entries.filter_map(Result::ok).map(|e| e.path()) {
-        let is_link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
-        let points_home = fs::read_link(&path).is_ok_and(|t| t.starts_with(real_home));
-        if is_link && points_home && !path.exists() {
+        if !is_link(&path) {
+            continue;
+        }
+        let Ok(target) = fs::read_link(&path) else { continue };
+        // Looks only at the folder in the home itself: if that is a link to an
+        // unplugged drive or an offline server, it still exists.
+        let is_gone = fs::symlink_metadata(&target).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        if is_inside(&target, real_home) && is_gone {
             let _ = fs::remove_dir(&path);
         }
     }
@@ -545,6 +571,49 @@ mod tests {
         assert_eq!(fs::read(profile.join("Music").join("own.txt")).unwrap(), b"own");
         remove(&root, "p1").unwrap();
         assert!(home.join("Documents").join("keep.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn users_own_links_are_followed_but_not_windows_legacy_ones() {
+        let base = temp("own-links");
+        let (home, root) = fake_home(&base);
+        let moved = base.join("other-drive").join("Projects");
+        fs::create_dir_all(&moved).unwrap();
+        fs::write(moved.join("code.rs"), b"code").unwrap();
+        junction::create(&home.join("Projects"), &moved).unwrap();
+        junction::create(&home.join("My Documents"), &home.join("Documents")).unwrap();
+        let attrib = std::process::Command::new(win::windows_program("System32\\attrib.exe"))
+            .args(["+H", "+S", "/L"])
+            .arg(home.join("My Documents"))
+            .status();
+        assert!(attrib.unwrap().success());
+
+        let profile = dir(&root, "p1").unwrap();
+        prepare(&profile, &home).unwrap();
+        assert_eq!(fs::read(profile.join("Projects").join("code.rs")).unwrap(), b"code");
+        assert!(fs::symlink_metadata(profile.join("My Documents")).is_err());
+
+        // The other drive is unplugged: the link in the home still counts.
+        fs::rename(base.join("other-drive"), base.join("unplugged")).unwrap();
+        prepare(&profile, &home).unwrap();
+        assert!(is_link(&profile.join("Projects")));
+        fs::rename(base.join("unplugged"), base.join("other-drive")).unwrap();
+
+        remove(&root, "p1").unwrap();
+        assert!(is_link(&home.join("Projects")));
+        assert_eq!(fs::read(moved.join("code.rs")).unwrap(), b"code");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn profiles_folder_is_not_linked_when_spelled_differently() {
+        let base = temp("spelling");
+        let (home, _) = fake_home(&base);
+        let root = PathBuf::from(home.join(".isolate").join("profiles").to_string_lossy().to_uppercase());
+        prepare(&root.join("p"), &home).unwrap();
+        assert!(fs::symlink_metadata(root.join("p").join(".isolate")).is_err(), "profile contains itself");
+        remove(&root, "p").unwrap();
         fs::remove_dir_all(&base).unwrap();
     }
 
