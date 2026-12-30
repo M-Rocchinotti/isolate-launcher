@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -21,6 +22,9 @@ use crate::win; // from win.rs: icons, file dialog, settings, message box
 
 const ROW_HEIGHT: f32 = 48.0;
 const ICON_SIZE: i32 = 64; // pixels requested from Windows (sharp on high-DPI)
+/// The same start asked for again this soon is a slip (double-click on
+/// Launch, Enter twice), not a wish for a second copy.
+const SAME_START_GUARD: Duration = Duration::from_secs(1);
 
 /// Opens the launcher window and runs it until it is closed.
 pub fn run() -> ExitCode {
@@ -105,6 +109,9 @@ fn setup_style(ctx: &egui::Context, theme: &Theme, animate: bool) {
     ctx.set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.animation_time = if animate { 0.12 } else { 0.0 };
+        if !animate {
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        }
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(14.0, 7.0);
         style.spacing.interact_size.y = 32.0;
@@ -147,7 +154,10 @@ fn semibold(size: f32) -> FontId {
 enum Msg {
     Apps(Result<Vec<App>, String>),
     Icon(String, usize, usize, Vec<u8>),
-    Picked(PathBuf),
+    /// The file dialog closed (`None`: cancelled).
+    Picked(Option<PathBuf>),
+    /// Deleting the profile finished (or failed).
+    Deleted(String, Result<(), String>),
 }
 
 /// Message under the Launch button (green, or red for errors).
@@ -166,17 +176,29 @@ struct Launcher {
     loading: bool,
     icons: HashMap<String, TextureHandle>,
     search: String,
+    /// The search the selection was made for.
+    searched: String,
     selected: Option<usize>,
     scroll_to_selected: bool,
+    /// The profiles folder (tests use a temp one).
+    root: PathBuf,
     profiles: Vec<String>,
     profile: Option<String>,
     new_profile: String,
     /// Profile whose "Delete" was clicked once; a second click deletes it.
     confirm_delete: Option<String>,
+    /// Profile being deleted in the background, and the thread doing it.
+    deleting: Option<(String, Option<JoinHandle<()>>)>,
+    /// The selected profile disappeared in this frame.
+    profile_just_lost: bool,
     admin: bool,
     elevated: bool,
     status: Option<Status>,
+    /// What was started last, and when (see `SAME_START_GUARD`).
+    last_start: Option<(String, Instant)>,
     first_frame: bool,
+    /// The file dialog is open (only one at a time).
+    browsing: bool,
     /// Whether the window had the keyboard focus last frame.
     was_focused: bool,
 }
@@ -213,6 +235,11 @@ impl Launcher {
             });
         }
 
+        Launcher::with_parts(theme, tx, rx, icon_requests, profile::root())
+    }
+
+    /// The window's starting state, with the app list still loading.
+    fn with_parts(theme: Theme, tx: Sender<Msg>, rx: Receiver<Msg>, icon_requests: Sender<String>, root: PathBuf) -> Self {
         Launcher {
             theme,
             rx,
@@ -222,16 +249,22 @@ impl Launcher {
             loading: true,
             icons: HashMap::new(),
             search: String::new(),
+            searched: String::new(),
             selected: None,
             scroll_to_selected: false,
-            profiles: profile::list(&profile::root()),
+            profiles: profile::list(&root),
+            root,
             profile: None,
             new_profile: String::new(),
             confirm_delete: None,
+            profile_just_lost: false,
+            deleting: None,
             admin: false,
             elevated: win::is_elevated(),
             status: None,
+            last_start: None,
             first_frame: true,
+            browsing: false,
             was_focused: true,
         }
     }
@@ -245,7 +278,8 @@ impl Launcher {
                     for app in &apps {
                         let _ = self.icon_requests.send(app.icon_source.clone());
                     }
-                    self.apps = apps;
+                    // Programs browsed to or dropped while the search ran stay on top.
+                    self.apps.extend(apps);
                 }
                 Msg::Apps(Err(e)) => {
                     self.loading = false;
@@ -256,7 +290,13 @@ impl Launcher {
                     let tex = ctx.load_texture(&source, image, TextureOptions::LINEAR);
                     self.icons.insert(source, tex);
                 }
-                Msg::Picked(path) => self.add_custom(path),
+                Msg::Deleted(name, result) => self.deleted(&name, result),
+                Msg::Picked(path) => {
+                    self.browsing = false;
+                    if let Some(path) = path {
+                        self.add_custom(path);
+                    }
+                }
             }
         }
     }
@@ -265,10 +305,14 @@ impl Launcher {
     fn add_custom(&mut self, path: PathBuf) {
         match App::from_path(&path) {
             Ok(app) => {
-                let _ = self.icon_requests.send(app.icon_source.clone());
-                self.apps.insert(0, app);
+                let listed = self.apps.iter().position(|a| a.icon_source.eq_ignore_ascii_case(&app.icon_source));
+                let index = listed.unwrap_or_else(|| {
+                    let _ = self.icon_requests.send(app.icon_source.clone());
+                    self.apps.insert(0, app);
+                    0
+                });
                 self.search.clear();
-                self.selected = Some(0);
+                self.selected = Some(index);
                 self.scroll_to_selected = true;
                 self.status = None;
             }
@@ -319,12 +363,28 @@ impl Launcher {
 
     /// Starts the selected app and reports the result.
     fn launch_selected(&mut self) {
+        // The click or Enter that brought the window back must not start the
+        // program with the normal login instead of the profile that is gone.
+        if self.profile_just_lost {
+            return;
+        }
+        self.disarm_delete();
         let selection = match self.selection() {
             Ok(selection) => selection,
             Err(e) => return self.set_status(e, true),
         };
+        if let Some(p) = selection.profile.as_deref().filter(|p| self.is_being_deleted(p)) {
+            return self.set_status(format!("Profile '{p}' is still being deleted."), true);
+        }
+        let what = format!("{:?} {:?} {}", selection.target, selection.profile, selection.admin);
+        if self.last_start.as_ref().is_some_and(|(last, at)| *last == what && at.elapsed() < SAME_START_GUARD) {
+            return;
+        }
         match launch::launch(&selection.request()) {
             Ok(started) => {
+                // Taken now, after a UAC prompt may have been answered: keys
+                // pressed while it was open don't ask a second time.
+                self.last_start = Some((what, Instant::now()));
                 // explorer.exe hands Store/system apps to the normal shell,
                 // so those never get this launcher's admin rights.
                 let via_shell = selection.target.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
@@ -363,16 +423,27 @@ impl Launcher {
     /// Reloads the profile list (profiles may change outside the window)
     /// and forgets a selected profile that no longer exists.
     fn refresh_profiles(&mut self) {
-        self.profiles = profile::list(&profile::root());
-        if self.profile.as_ref().is_some_and(|p| !self.profiles.contains(p)) {
-            self.profile = None;
+        self.profiles = profile::list(&self.root);
+        if let Some(gone) = self.profile.take_if(|p| !self.profiles.contains(p)) {
+            self.profile_just_lost = true;
+            self.set_status(format!("Profile '{gone}' no longer exists — switched to Normal."), true);
+        }
+    }
+
+    /// Takes back a delete that was not confirmed, with its question.
+    fn disarm_delete(&mut self) {
+        if self.confirm_delete.take().is_some() {
+            self.status = None;
         }
     }
 
     /// Creates the profile typed in the "New profile" field and selects it.
     fn create_profile(&mut self) {
         let name = self.new_profile.trim().to_string();
-        let dir = match profile::dir(&profile::root(), &name) {
+        if self.is_being_deleted(&name) {
+            return self.set_status(format!("Profile '{name}' is still being deleted."), true);
+        }
+        let dir = match profile::dir(&self.root, &name) {
             Ok(dir) => dir,
             Err(e) => return self.set_status(e, true),
         };
@@ -381,6 +452,9 @@ impl Launcher {
             return self.set_status(format!("cannot create {}: {e}", dir.display()), true);
         }
         self.refresh_profiles();
+        // Windows ignores case: "Work" may be the existing folder "work".
+        let listed = self.profiles.iter().find(|p| p.eq_ignore_ascii_case(&name));
+        let name = listed.cloned().unwrap_or(name);
         self.profile = Some(name.clone());
         self.new_profile.clear();
         if existed {
@@ -391,20 +465,44 @@ impl Launcher {
     }
 
     /// Deletes the selected profile (after the second click on "Delete").
-    fn delete_profile(&mut self, name: &str) {
-        match profile::remove(&profile::root(), name) {
-            Ok(()) => {
-                self.refresh_profiles();
-                self.set_status(format!("Deleted profile '{name}'. Your own files were not touched."), false);
-            }
+    /// On its own thread: a profile with an app's cache takes many seconds.
+    fn delete_profile(&mut self, name: &str, ctx: &egui::Context) {
+        self.confirm_delete = None;
+        if self.deleting.is_some() {
+            return;
+        }
+        self.set_status(format!("Deleting profile '{name}'…"), false);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (root, profile_name) = (self.root.clone(), name.to_string());
+        let worker = thread::spawn(move || {
+            let result = profile::remove(&root, &profile_name);
+            let _ = tx.send(Msg::Deleted(profile_name, result));
+            ctx.request_repaint();
+        });
+        self.deleting = Some((name.to_string(), Some(worker)));
+    }
+
+    /// Reports how deleting profile `name` went.
+    fn deleted(&mut self, name: &str, result: Result<(), String>) {
+        self.deleting = None;
+        if result.is_ok() && self.profile.as_deref() == Some(name) {
+            self.profile = None;
+        }
+        self.refresh_profiles();
+        match result {
+            Ok(()) => self.set_status(format!("Deleted profile '{name}'. Your own files were not touched."), false),
             Err(e) => self.set_status(e, true),
         }
-        self.confirm_delete = None;
+    }
+
+    /// True while `name` (in any case, as Windows sees folders) is being deleted.
+    fn is_being_deleted(&self, name: &str) -> bool {
+        self.deleting.as_ref().is_some_and(|(d, _)| d.eq_ignore_ascii_case(name))
     }
 
     /// Opens the selected profile's folder in Explorer.
     fn open_profile_folder(&mut self, name: &str) {
-        let result = profile::dir(&profile::root(), name).and_then(|dir| {
+        let result = profile::dir(&self.root, name).and_then(|dir| {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Command::new(win::windows_program("explorer.exe")).arg(&dir).spawn().map(|_| ()).map_err(|e| e.to_string())
         });
@@ -414,15 +512,23 @@ impl Launcher {
     }
 
     /// Opens the Windows file dialog on a background thread (it blocks).
-    fn browse(&self, ctx: &egui::Context) {
+    fn browse(&mut self, ctx: &egui::Context) {
+        self.browsing = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            if let Some(path) = win::pick_program() {
-                let _ = tx.send(Msg::Picked(path));
-                ctx.request_repaint();
-            }
+            let _ = tx.send(Msg::Picked(win::pick_program()));
+            ctx.request_repaint();
         });
+    }
+}
+
+impl Drop for Launcher {
+    /// Closing the window lets a running delete finish, not stop halfway.
+    fn drop(&mut self) {
+        if let Some(worker) = self.deleting.take().and_then(|(_, worker)| worker) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -431,13 +537,13 @@ fn spawn_icon_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
     let (req_tx, req_rx) = channel::<String>();
     thread::spawn(move || {
         win::com_init();
-        for (n, source) in req_rx.into_iter().enumerate() {
-            if let Some((w, h, rgba)) = win::icon_rgba(&source, ICON_SIZE)
-                && tx.send(Msg::Icon(source, w, h, rgba)).is_err()
-            {
-                return; // window closed
-            }
-            if n % 16 == 0 {
+        for source in req_rx {
+            if let Some((w, h, rgba)) = win::icon_rgba(&source, ICON_SIZE) {
+                if tx.send(Msg::Icon(source, w, h, rgba)).is_err() {
+                    return; // window closed
+                }
+                // Every time (egui merges requests into one frame), or the
+                // last icons stay grey until the mouse moves.
                 ctx.request_repaint();
             }
         }
@@ -450,11 +556,20 @@ fn spawn_icon_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
 impl eframe::App for Launcher {
     /// Draws one frame: header, app list on the left, details on the right.
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+impl Launcher {
+    /// One frame of the window (apart from `eframe`, so tests can drive it).
+    fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
         // Back in the window: profiles may have been added or removed meanwhile.
+        self.profile_just_lost = false;
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
+            self.disarm_delete();
             self.refresh_profiles();
         }
         self.was_focused = focused;
@@ -468,6 +583,15 @@ impl eframe::App for Launcher {
             self.add_custom(path);
         }
 
+        // A new search selects its best hit, so Enter starts what is on top
+        // (not an earlier selection that merely still matches).
+        if self.search != self.searched {
+            self.searched = self.search.clone();
+            if !self.search.trim().is_empty() {
+                self.selected = None;
+            }
+            self.scroll_to_selected = true;
+        }
         let filtered = self.filtered();
         if self.selected.is_none_or(|s| !filtered.contains(&s)) {
             self.selected = filtered.first().copied();
@@ -495,11 +619,19 @@ impl eframe::App for Launcher {
 impl Launcher {
     /// Keyboard: ↑/↓ select, Enter launches (or creates the typed profile), Esc clears.
     fn handle_keys(&mut self, ctx: &egui::Context, filtered: &[usize]) {
+        // An open drop-down list gets the keys itself.
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        // Enter on a button reached with Tab belongs to that button.
+        let enter_is_ours = ctx.memory(|m| m.focused().is_none_or(|f| f == Id::new("search") || f == Id::new("new-profile")));
         let (down, up, enter, esc) = ctx.input_mut(|i| {
+            // A held-down Enter repeats: only the first press counts.
+            let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::Enter),
+                enter_is_ours && i.consume_key(Modifiers::NONE, Key::Enter) && fresh,
                 i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
@@ -515,7 +647,7 @@ impl Launcher {
         }
         if esc {
             self.search.clear();
-            self.confirm_delete = None;
+            self.disarm_delete();
         }
         if enter {
             if ctx.memory(|m| m.has_focus(Id::new("new-profile"))) {
@@ -554,7 +686,8 @@ impl Launcher {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Browse…").on_hover_text("Pick any .exe or shortcut (or drop it on this window)").clicked() {
+                let browse = ui.add_enabled(!self.browsing, egui::Button::new("Browse…"));
+                if browse.on_hover_text("Pick any .exe or shortcut (or drop it on this window)").clicked() {
                     self.browse(ui.ctx());
                 }
                 if self.elevated {
@@ -578,6 +711,9 @@ impl Launcher {
         if self.first_frame || (!other_focused && !search.has_focus()) {
             search.request_focus();
         }
+        if search.changed() {
+            ui.ctx().request_repaint();
+        }
         ui.add_space(4.0);
 
         if self.loading {
@@ -595,8 +731,17 @@ impl Launcher {
         let scroll_to = std::mem::take(&mut self.scroll_to_selected);
         let mut clicked = None;
         let mut double_clicked = false;
+        // Set before `show_rows`: it works out the visible rows from this spacing.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let selected_row = self.selected.and_then(|s| filtered.iter().position(|&i| i == s));
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_HEIGHT, filtered.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+            // Worked out from the row number: a row far outside the view is
+            // not drawn, but the list still has to jump to it.
+            if let Some(row) = selected_row.filter(|_| scroll_to) {
+                let top = ui.max_rect().top() + (row as f32 - range.start as f32) * ROW_HEIGHT;
+                let rect = Rect::from_min_size(Pos2::new(ui.max_rect().left(), top), Vec2::new(ui.available_width(), ROW_HEIGHT));
+                ui.scroll_to_rect(rect, Some(Align::Center));
+            }
             for &idx in &filtered[range] {
                 let app = &self.apps[idx];
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
@@ -613,9 +758,6 @@ impl Launcher {
                 let max_w = rect.right() - text_x - 10.0;
                 paint_text(ui, Pos2::new(text_x, rect.top() + 7.0), &app.name, FontId::proportional(15.5), self.theme.text, max_w);
                 paint_text(ui, Pos2::new(text_x, rect.top() + 27.0), &app.detail, FontId::proportional(11.5), self.theme.text_dim, max_w);
-                if scroll_to && selected {
-                    ui.scroll_to_rect(rect, Some(Align::Center));
-                }
                 if resp.clicked() {
                     clicked = Some(idx);
                 }
@@ -626,7 +768,7 @@ impl Launcher {
         });
         if let Some(idx) = clicked {
             self.selected = Some(idx);
-            self.confirm_delete = None;
+            self.disarm_delete();
         }
         if double_clicked {
             self.launch_selected();
@@ -645,12 +787,22 @@ impl Launcher {
         }
     }
 
+    /// The last message (green, or red for errors).
+    fn status_line(&self, ui: &mut Ui) {
+        if let Some(status) = &self.status {
+            let color = if status.error { self.theme.danger } else { self.theme.success };
+            ui.add(egui::Label::new(RichText::new(&status.text).size(12.5).color(color)).wrap());
+        }
+    }
+
     /// Right card: selected app, profile, permissions, Launch and shortcut.
     fn details(&mut self, ui: &mut Ui) {
         let t = &self.theme;
-        let (text_dim, accent, danger, success) = (t.text_dim, t.accent, t.danger, t.success);
+        let (text_dim, accent, danger) = (t.text_dim, t.accent, t.danger);
         let Some(app) = self.selected.and_then(|i| self.apps.get(i)).cloned() else {
             ui.label(RichText::new("Choose a program on the left.").color(text_dim));
+            // E.g. why the program search failed and the list is empty.
+            self.status_line(ui);
             return;
         };
 
@@ -666,6 +818,12 @@ impl Launcher {
         });
         ui.add_space(10.0);
 
+        // The confirmation belongs to one profile: choosing another one
+        // withdraws it, so switching back never deletes with one click.
+        if self.confirm_delete.is_some() && self.confirm_delete != self.profile {
+            self.disarm_delete();
+        }
+
         // Profile
         section_title(ui, "PROFILE", text_dim);
         let can_isolate = app.can_isolate();
@@ -677,6 +835,7 @@ impl Launcher {
             egui::ComboBox::from_id_salt("profile")
                 .selected_text(label)
                 .width(ui.available_width())
+                .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.profile, None, "Normal — your usual login");
                     for p in &self.profiles {
@@ -694,23 +853,24 @@ impl Launcher {
                 }
             });
             if let Some(p) = self.profile.clone() {
-                ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.deleting.is_none(), |ui| ui.horizontal(|ui| {
                     if ui.button("Open folder").clicked() {
                         self.open_profile_folder(&p);
                     }
-                    // The confirmation belongs to this profile only: switching
-                    // profiles in between never deletes the other one.
                     let armed = self.confirm_delete.as_deref() == Some(p.as_str());
                     let delete_text = if armed { "Click again to delete" } else { "Delete profile" };
                     let delete = egui::Button::new(RichText::new(delete_text).color(danger));
-                    if ui.add(delete).on_hover_text("Removes this profile's logins and cache. Your own files stay.").clicked() {
-                        if armed {
-                            self.delete_profile(&p);
-                        } else {
+                    let delete = ui.add(delete).on_hover_text("Removes this profile's logins and cache. Your own files stay.");
+                    if delete.clicked() {
+                        // A double-click is one decision, not the confirmation.
+                        if !armed {
                             self.confirm_delete = Some(p.clone());
+                            self.set_status(format!("Click again to delete profile '{p}' with its logins and cache."), true);
+                        } else if !delete.double_clicked() && !delete.triple_clicked() {
+                            self.delete_profile(&p, ui.ctx());
                         }
                     }
-                });
+                }));
             }
         });
         if !can_isolate {
@@ -739,10 +899,7 @@ impl Launcher {
 
         // Launch button + status, pinned to the bottom of the card
         ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
-            if let Some(status) = &self.status {
-                let color = if status.error { danger } else { success };
-                ui.add(egui::Label::new(RichText::new(&status.text).size(12.5).color(color)).wrap());
-            }
+            self.status_line(ui);
             let button = egui::Button::new(RichText::new("Launch").font(semibold(17.0)).color(Color32::WHITE))
                 .fill(accent)
                 .stroke(Stroke::new(1.0, Color32::from_white_alpha(70)))
@@ -810,3 +967,6 @@ fn paint_backdrop(ui: &Ui, rect: Rect) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
