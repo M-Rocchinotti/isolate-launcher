@@ -42,6 +42,12 @@ EXAMPLES:
   isolate run --admin alt \"C:\\Program Files\\App\\app.exe\" --some-flag
   isolate shortcut work discord";
 
+/// Prints a line like `println!`, but never crashes when nobody reads the
+/// output any more: the program is already started and its exit code matters.
+macro_rules! say {
+    ($($text:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($text)*); }};
+}
+
 /// Runs the command line `args`. Errors go to the console, or to a message
 /// box when there is none (started from a shortcut or as the elevated copy).
 pub fn run(args: &[OsString], has_console: bool) -> ExitCode {
@@ -49,7 +55,7 @@ pub fn run(args: &[OsString], has_console: bool) -> ExitCode {
         Ok(code) => code,
         Err(msg) => {
             if has_console {
-                eprintln!("error: {msg}");
+                let _ = writeln!(std::io::stderr(), "error: {msg}");
             } else {
                 win::show_error("isolate", &msg);
             }
@@ -69,29 +75,29 @@ fn dispatch(args: &[OsString]) -> Result<ExitCode, String> {
             let (root, _) = profiles_root(rest)?;
             let names = profile::list(&root);
             if names.is_empty() {
-                println!("no profiles yet ({})", root.display());
+                say!("no profiles yet ({})", root.display());
             }
-            names.iter().for_each(|n| println!("{n}"));
+            names.iter().for_each(|n| say!("{n}"));
             Ok(ExitCode::SUCCESS)
         }
         "path" => {
             let (root, rest) = profiles_root(rest)?;
-            println!("{}", profile::dir(&root, text(rest, 0, "profile")?)?.display());
+            say!("{}", profile::dir(&root, text(rest, 0, "profile")?)?.display());
             Ok(ExitCode::SUCCESS)
         }
         "remove" => {
             let (root, rest) = profiles_root(rest)?;
             let name = text(rest, 0, "profile")?;
             profile::remove(&root, name)?;
-            println!("removed profile '{name}' (its logins and cache are gone; your files are untouched)");
+            say!("removed profile '{name}' (its logins and cache are gone; your files are untouched)");
             Ok(ExitCode::SUCCESS)
         }
         "-V" | "--version" | "version" => {
-            println!("isolate {}", env!("CARGO_PKG_VERSION"));
+            say!("isolate {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         "-h" | "--help" | "help" => {
-            println!("{USAGE}");
+            say!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
@@ -203,13 +209,13 @@ fn cmd_run(args: &[OsString]) -> Result<ExitCode, String> {
     match launch::launch(&options.request())? {
         Started::Elevated => {
             if options.wait {
-                println!("note: --wait does not work with --admin");
+                say!("note: --wait does not work with --admin");
             }
-            println!("started as administrator (confirm the Windows prompt)");
+            say!("started as administrator (confirm the Windows prompt)");
             Ok(ExitCode::SUCCESS)
         }
         Started::Process(mut child) => {
-            println!(
+            say!(
                 "started {} (pid {}) in profile '{}'",
                 options.target.exe.display(),
                 child.id(),
@@ -229,7 +235,7 @@ fn cmd_shortcut(args: &[OsString]) -> Result<ExitCode, String> {
     let options = parse_run(args, &real_local_appdata())?;
     use_profiles_home(&options);
     let path = shortcut::create_on_desktop(&options.name, &options.request())?;
-    println!("created {}", path.display());
+    say!("created {}", path.display());
     Ok(ExitCode::SUCCESS)
 }
 
