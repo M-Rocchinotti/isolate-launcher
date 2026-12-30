@@ -133,17 +133,31 @@ fn output_with_timeout(mut cmd: Command, limit: Duration) -> Result<(Vec<u8>, Ve
     Ok((stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default()))
 }
 
-/// Turns the script's output into apps, A–Z, one entry per name.
+/// Turns the script's output into apps, A–Z. Listed once: the same program
+/// with the same arguments, and Start-menu entries that only repeat a name.
+/// Different programs sharing a name all stay (their detail line differs).
 /// Rows: kind, name, exe, args, cwd, app_id, icon_source (tab-separated).
 fn parse(text: &str) -> Vec<App> {
     let mut seen_names = HashSet::new();
+    let mut seen_programs = HashSet::new();
     let mut apps = Vec::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let [kind, name, exe, args, cwd, app_id, icon] = f[..] else { continue };
         let name = name.trim();
-        if name.is_empty() || !seen_names.insert(name.to_lowercase()) {
-            continue; // same entry from both Start-menu folders, or already listed
+        if name.is_empty() {
+            continue;
+        }
+        let new_name = seen_names.insert(name.to_lowercase());
+        let wanted = match kind {
+            // Both Start-menu folders may hold the same shortcut.
+            "lnk" => seen_programs.insert((name.to_lowercase(), exe.to_lowercase(), args.to_string())),
+            "store" => seen_programs.insert((name.to_lowercase(), app_id.to_lowercase(), String::new())),
+            // Windows lists every shortcut a second time as a Start-menu entry.
+            _ => new_name,
+        };
+        if !wanted {
+            continue;
         }
         let target = (!exe.is_empty()).then(|| Target {
             exe: PathBuf::from(exe),
@@ -236,7 +250,7 @@ mod tests {
     #[test]
     fn parses_rows_and_dedupes_by_name() {
         let text = "lnk\tDiscord\tC:\\D\\Discord.exe\t--processStart Discord.exe\t\t\tC:\\s\\Discord.lnk\n\
-                    lnk\tdiscord\tC:\\other.exe\t\t\t\tC:\\x.lnk\n\
+                    lnk\tdiscord\tc:\\d\\discord.exe\t--processStart Discord.exe\t\t\tC:\\x.lnk\n\
                     store\tClaude\tC:\\WA\\claude-desktop.exe\t\t\tClaude_x!Claude\tshell:AppsFolder\\Claude_x!Claude\n\
                     shell\tCalculator\t\t\t\tMicrosoft.Calc!App\tshell:AppsFolder\\Microsoft.Calc!App\n\
                     broken line\n";
@@ -291,5 +305,16 @@ mod tests {
         for a in apps.iter().filter(|a| a.name.contains("Claude") || a.name.contains("Discord")) {
             println!("{} | isolatable={} | {:?}", a.name, a.can_isolate(), a.target);
         }
+    }
+
+    #[test]
+    fn different_programs_with_the_same_name_are_all_listed() {
+        let text = "lnk\tPython\tC:\\a\\python.exe\t\t\t\tC:\\a.lnk\n\
+                    lnk\tPython\tC:\\b\\python.exe\t\t\t\tC:\\b.lnk\n\
+                    lnk\tPython\tc:\\A\\PYTHON.EXE\t\t\t\tC:\\c.lnk\n\
+                    store\tPython\t\t\t\tPy_x!Python\tshell:AppsFolder\\Py_x!Python\n\
+                    shell\tPython\t\t\t\tC:\\a\\python.exe\tshell:AppsFolder\\x\n";
+        let details: Vec<_> = parse(text).into_iter().map(|a| a.detail).collect();
+        assert_eq!(details, ["C:\\a\\python.exe", "C:\\b\\python.exe", "Store app · no profiles"]);
     }
 }
