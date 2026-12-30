@@ -251,3 +251,12 @@ fn adding_the_same_program_again_does_not_duplicate_it() {
     assert_eq!(h.launcher.apps.len(), 2);
     assert_eq!(h.selected_name(), "Mine");
 }
+
+#[test]
+fn a_cancelled_file_dialog_frees_the_browse_button() {
+    let mut h = Harness::new("browse");
+    h.launcher.browsing = true;
+    h.launcher.tx.send(Msg::Picked(None)).unwrap();
+    h.frame(vec![]);
+    assert!(!h.launcher.browsing);
+}

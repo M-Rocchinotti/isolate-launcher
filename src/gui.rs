@@ -151,7 +151,8 @@ fn semibold(size: f32) -> FontId {
 enum Msg {
     Apps(Result<Vec<App>, String>),
     Icon(String, usize, usize, Vec<u8>),
-    Picked(PathBuf),
+    /// The file dialog closed (`None`: cancelled).
+    Picked(Option<PathBuf>),
 }
 
 /// Message under the Launch button (green, or red for errors).
@@ -187,6 +188,8 @@ struct Launcher {
     /// What was started last, and when (see `SAME_START_GUARD`).
     last_start: Option<(String, Instant)>,
     first_frame: bool,
+    /// The file dialog is open (only one at a time).
+    browsing: bool,
     /// Whether the window had the keyboard focus last frame.
     was_focused: bool,
 }
@@ -250,6 +253,7 @@ impl Launcher {
             status: None,
             last_start: None,
             first_frame: true,
+            browsing: false,
             was_focused: true,
         }
     }
@@ -275,7 +279,12 @@ impl Launcher {
                     let tex = ctx.load_texture(&source, image, TextureOptions::LINEAR);
                     self.icons.insert(source, tex);
                 }
-                Msg::Picked(path) => self.add_custom(path),
+                Msg::Picked(path) => {
+                    self.browsing = false;
+                    if let Some(path) = path {
+                        self.add_custom(path);
+                    }
+                }
             }
         }
     }
@@ -444,14 +453,13 @@ impl Launcher {
     }
 
     /// Opens the Windows file dialog on a background thread (it blocks).
-    fn browse(&self, ctx: &egui::Context) {
+    fn browse(&mut self, ctx: &egui::Context) {
+        self.browsing = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            if let Some(path) = win::pick_program() {
-                let _ = tx.send(Msg::Picked(path));
-                ctx.request_repaint();
-            }
+            let _ = tx.send(Msg::Picked(win::pick_program()));
+            ctx.request_repaint();
         });
     }
 }
@@ -608,7 +616,8 @@ impl Launcher {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Browse…").on_hover_text("Pick any .exe or shortcut (or drop it on this window)").clicked() {
+                let browse = ui.add_enabled(!self.browsing, egui::Button::new("Browse…"));
+                if browse.on_hover_text("Pick any .exe or shortcut (or drop it on this window)").clicked() {
                     self.browse(ui.ctx());
                 }
                 if self.elevated {
