@@ -131,3 +131,14 @@ fn enter_on_a_focused_button_does_not_launch() {
     h.frame(vec![key(Key::Enter, false)]);
     assert_eq!(h.starts("one"), 0);
 }
+
+#[test]
+fn typing_selects_the_best_match() {
+    let mut h = Harness::new("search");
+    // "7-Zip" matches "c" only through its path; "Calculator" starts with it.
+    h.found(vec![app("7-Zip"), app("Calculator")]);
+    assert_eq!(h.selected_name(), "7-Zip");
+    h.frame(vec![egui::Event::Text("c".into())]);
+    h.frame(vec![]);
+    assert_eq!(h.selected_name(), "Calculator");
+}

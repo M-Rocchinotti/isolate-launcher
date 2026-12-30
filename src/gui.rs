@@ -170,6 +170,8 @@ struct Launcher {
     loading: bool,
     icons: HashMap<String, TextureHandle>,
     search: String,
+    /// The search the selection was made for.
+    searched: String,
     selected: Option<usize>,
     scroll_to_selected: bool,
     /// The profiles folder (tests use a temp one).
@@ -235,6 +237,7 @@ impl Launcher {
             loading: true,
             icons: HashMap::new(),
             search: String::new(),
+            searched: String::new(),
             selected: None,
             scroll_to_selected: false,
             profiles: profile::list(&root),
@@ -497,6 +500,15 @@ impl Launcher {
             self.add_custom(path);
         }
 
+        // A new search selects its best hit, so Enter starts what is on top
+        // (not an earlier selection that merely still matches).
+        if self.search != self.searched {
+            self.searched = self.search.clone();
+            if !self.search.trim().is_empty() {
+                self.selected = None;
+            }
+            self.scroll_to_selected = true;
+        }
         let filtered = self.filtered();
         if self.selected.is_none_or(|s| !filtered.contains(&s)) {
             self.selected = filtered.first().copied();
@@ -614,6 +626,9 @@ impl Launcher {
         let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != search.id));
         if self.first_frame || (!other_focused && !search.has_focus()) {
             search.request_focus();
+        }
+        if search.changed() {
+            ui.ctx().request_repaint();
         }
         ui.add_space(4.0);
 
